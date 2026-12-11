@@ -138,6 +138,8 @@ pub struct LoadedConfig {
     machine_config_path: Option<PathBuf>,
     machine_config_writable: bool,
     user_overrides_path: Option<PathBuf>,
+    /// The merged document (known keys only), kept even when it has errors.
+    merged: Table,
 }
 
 impl LoadedConfig {
@@ -212,23 +214,76 @@ impl LoadedConfig {
     pub fn user_overrides_path(&self) -> Option<&Path> {
         self.user_overrides_path.as_deref()
     }
+
+    /// The merged value of a setting as TOML, from whichever layer supplied
+    /// it; None when no layer sets it (the default applies). `key` is a
+    /// global key path or a Source key path (`source[alpha].directory`).
+    /// Works even when the configuration has errors.
+    pub fn value(&self, key: &str) -> Option<&Value> {
+        match split_source_key(key) {
+            Some((name, rest)) => {
+                let entry = self
+                    .merged
+                    .get("source")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_table)
+                    .find(|t| t.get("name").and_then(Value::as_str) == Some(name))?;
+                get_path(entry, rest)
+            }
+            None => get_path(&self.merged, key),
+        }
+    }
+
+    /// The names of the merged Sources, in order.
+    pub fn source_names(&self) -> Vec<String> {
+        match self.merged.get("source") {
+            Some(Value::Array(entries)) => entries
+                .iter()
+                .filter_map(|e| e.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Splits `source[alpha].directory` into `("alpha", "directory")`.
+pub(crate) fn split_source_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("source[")?;
+    let close = rest.find("].")?;
+    Some((&rest[..close], &rest[close + 2..]))
+}
+
+/// File contents to use instead of reading the files: the settings editor
+/// validates its pending edits this way before writing anything.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DocumentTexts {
+    /// Some(text) replaces the Machine Config file's content.
+    pub machine: Option<String>,
+    /// Some(text) replaces the User Overrides file's content.
+    pub user: Option<String>,
 }
 
 /// Reads, merges and validates every layer. Never fails: problems are in the
 /// result.
 pub fn load(inputs: &ConfigInputs) -> LoadedConfig {
+    load_with(inputs, &DocumentTexts::default())
+}
+
+/// [`load`] with some file contents given instead of read.
+pub(crate) fn load_with(inputs: &ConfigInputs, texts: &DocumentTexts) -> LoadedConfig {
     let mut merged = Merged::default();
     let mut problems = Vec::new();
 
     let mut machine_config_writable = false;
     if let Some(path) = &inputs.machine_config {
-        match read_document(path, &mut problems) {
+        match read_document(path, texts.machine.as_deref(), &mut problems) {
             Some(doc) => {
                 machine_config_writable =
                     std::fs::OpenOptions::new().append(true).open(path).is_ok();
                 merged.apply(&doc, &origin(Layer::Machine, path));
             }
-            None if !path.exists() => {
+            None if texts.machine.is_none() && !path.exists() => {
                 let problem = Problem::error("", "configuration file not found")
                     .at(Some(&path.display().to_string()));
                 problems.push(if inputs.machine_config_required {
@@ -246,8 +301,8 @@ pub fn load(inputs: &ConfigInputs) -> LoadedConfig {
         }
     }
     if let Some(path) = &inputs.user_overrides
-        && path.exists()
-        && let Some(doc) = read_document(path, &mut problems)
+        && (texts.user.is_some() || path.exists())
+        && let Some(doc) = read_document(path, texts.user.as_deref(), &mut problems)
     {
         merged.apply(&doc, &origin(Layer::User, path));
     }
@@ -272,7 +327,8 @@ pub fn load(inputs: &ConfigInputs) -> LoadedConfig {
     );
     merged.origins.extend(flags.origins);
 
-    let config = match Value::Table(merged.doc).try_into::<Config>() {
+    let merged_doc = merged.doc;
+    let config = match Value::Table(merged_doc.clone()).try_into::<Config>() {
         Ok(config) => {
             check_merged(&config, &mut problems);
             Some(config)
@@ -293,6 +349,7 @@ pub fn load(inputs: &ConfigInputs) -> LoadedConfig {
         machine_config_path: inputs.machine_config.clone(),
         machine_config_writable,
         user_overrides_path: inputs.user_overrides.clone(),
+        merged: merged_doc,
     }
 }
 
@@ -304,9 +361,13 @@ fn origin(layer: Layer, path: &Path) -> Origin {
 }
 
 /// Reads and walks one TOML file; None if it cannot be read or parsed.
-fn read_document(path: &Path, problems: &mut Vec<Problem>) -> Option<Table> {
+fn read_document(path: &Path, given: Option<&str>, problems: &mut Vec<Problem>) -> Option<Table> {
     let location = path.display().to_string();
-    let text = match std::fs::read_to_string(path) {
+    let read = match given {
+        Some(text) => Ok(text.to_owned()),
+        None => std::fs::read_to_string(path),
+    };
+    let text = match read {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -340,9 +401,9 @@ fn line_of(text: &str, offset: usize) -> usize {
 }
 
 /// Global keys whose lists concatenate across Machine Config and User Overrides.
-const CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "archive.rules"];
+pub(crate) const CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "archive.rules"];
 /// Source keys whose lists concatenate.
-const SOURCE_CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "rules"];
+pub(crate) const SOURCE_CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "rules"];
 
 /// The merged document so far, holding known keys only.
 #[derive(Default)]
@@ -430,7 +491,7 @@ impl Merged {
     }
 }
 
-fn get_path<'a>(table: &'a Table, key: &str) -> Option<&'a Value> {
+pub(crate) fn get_path<'a>(table: &'a Table, key: &str) -> Option<&'a Value> {
     let mut parts = key.split('.');
     let mut value = table.get(parts.next()?)?;
     for part in parts {
@@ -621,7 +682,7 @@ fn flag_layer(flags: &[FlagSetting], problems: &mut Vec<Problem>) -> OverrideLay
 /// paths, enums, patterns and timestamps; `true`/`false`; an integer; TOML
 /// syntax (`["a", "b"]`, `{ action = "move", path = "/x" }`) for lists and
 /// tables. Then checks it like a file value.
-fn parse_override(
+pub(crate) fn parse_override(
     raw: &str,
     setting: &Setting,
     path: &str,
