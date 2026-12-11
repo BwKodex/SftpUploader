@@ -43,10 +43,11 @@ fn a_headless_run_uploads_to_the_server_and_exits_0() {
         .output()
         .expect("binary runs");
 
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "succeeded=2 skipped=0 failed=0 exit=0 report=-\n",
-        "stderr: {}",
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        summary.starts_with("succeeded=2 skipped=0 failed=0 exit=0 report=")
+            && !summary.ends_with("report=-\n"),
+        "{summary} stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.status.code(), Some(0));

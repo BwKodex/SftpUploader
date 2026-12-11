@@ -55,10 +55,14 @@ fn a_headless_run_that_cannot_connect_prints_the_summary_line_and_exits_3() {
         .expect("binary runs");
 
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(
-        stdout,
-        "succeeded=0 skipped=0 failed=0 exit=3 report=-\n",
-        "stderr: {}",
+    // A Run with a Data Directory writes its Report there.
+    let report = data_dir.join("reports");
+    assert!(
+        stdout.starts_with(&format!(
+            "succeeded=0 skipped=0 failed=0 exit=3 report={}",
+            report.display()
+        )),
+        "{stdout} stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.status.code(), Some(3));

@@ -53,10 +53,11 @@ fn a_headless_run_reads_s3_credentials_from_the_environment_and_from_file_varian
         .expect("binary runs");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "succeeded=2 skipped=0 failed=0 exit=0 report=-\n",
-        "stderr: {stderr}"
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        summary.starts_with("succeeded=2 skipped=0 failed=0 exit=0 report=")
+            && !summary.ends_with("report=-\n"),
+        "{summary} stderr: {stderr}"
     );
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(sftp.read("/upload/raw-s3/hello.txt"), b"hello world");

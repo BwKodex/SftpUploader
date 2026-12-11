@@ -143,7 +143,7 @@ fn a_retry_uploads_only_the_failed_files_and_is_listed_as_a_retry() {
     let (code, out, err) = f.retry(&failed_run);
 
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "succeeded=1 skipped=0 failed=0 exit=0 report=-\n");
+    assert!(out.starts_with("succeeded=1 skipped=0 failed=0 exit=0 report="));
     let runs = StateStore::open_in(&f.data_dir)
         .unwrap()
         .list_runs()
@@ -173,7 +173,7 @@ fn source_narrows_a_retry_to_the_named_sources() {
 
     let (code, out, err) = f.retry_sources(&failed_run, &["alpha"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "succeeded=1 skipped=0 failed=0 exit=0 report=-\n");
+    assert!(out.starts_with("succeeded=1 skipped=0 failed=0 exit=0 report="));
 }
 
 #[test]

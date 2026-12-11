@@ -1,6 +1,7 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod args;
 pub mod console;
 pub mod diagnostics;
 pub mod dry_run;
@@ -14,7 +15,7 @@ mod guard;
 pub use guard::run_guarded;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{Engine, EngineDeps, Phase, RunId, RunMode, RunRequest, RunResult};
 
 use crate::console::{Console, console_line, status_line_wanted};
+use crate::report::{ReportCollector, default_report_path};
 
 use crate::dry_run::{SourceArg, selection};
 use time::format_description::well_known::Rfc3339;
@@ -89,7 +91,15 @@ pub fn run_headless_with(
         Some(dir) => DataDir::Given(dir),
         None => DataDir::None,
     };
-    headless(inputs, RunMode::Upload, &[], deps, target, stdout, stderr)
+    headless_run(
+        inputs,
+        RunMode::Upload,
+        &HeadlessOptions::default(),
+        deps,
+        target,
+        stdout,
+        stderr,
+    )
 }
 
 /// The binary's Headless Run: the Data Directory comes from the
@@ -103,10 +113,10 @@ pub fn run_headless_shared(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    headless(
+    headless_run(
         inputs,
         RunMode::Upload,
-        sources,
+        &HeadlessOptions::sources(sources),
         deps,
         DataDir::FromConfig,
         stdout,
@@ -132,10 +142,10 @@ pub fn retry_failed_with(
         Some(dir) => DataDir::Given(dir),
         None => DataDir::None,
     };
-    headless(
+    headless_run(
         inputs,
         RunMode::Retry { retry_of },
-        sources,
+        &HeadlessOptions::sources(sources),
         deps,
         target,
         stdout,
@@ -153,10 +163,10 @@ pub fn retry_failed_shared(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    headless(
+    headless_run(
         inputs,
         RunMode::Retry { retry_of },
-        sources,
+        &HeadlessOptions::sources(sources),
         deps,
         DataDir::FromConfig,
         stdout,
@@ -164,23 +174,50 @@ pub fn retry_failed_shared(
     )
 }
 
-/// Where a Headless Run keeps its Upload State and run lock.
-enum DataDir<'a> {
-    /// Nowhere: no state, no lock (tests and embedders).
+/// Where a Headless Run keeps its Upload State, run lock and Reports.
+pub enum DataDir<'a> {
+    /// Nowhere: no state, no lock, no Report unless asked for (tests and
+    /// embedders).
     None,
     Given(&'a Path),
+    /// The binary: the configuration's Data Directory, which must exist.
     FromConfig,
 }
 
-fn headless(
+/// What a Headless Run (or `--retry-failed`) is asked for besides its
+/// configuration and mode.
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessOptions {
+    /// `--source <name>`: only these Sources.
+    pub sources: Vec<SourceArg>,
+    /// `--report <path>`: the Report goes here instead of
+    /// `report.directory`.
+    pub report: Option<PathBuf>,
+}
+
+impl HeadlessOptions {
+    pub fn sources(sources: &[SourceArg]) -> Self {
+        Self {
+            sources: sources.to_vec(),
+            report: None,
+        }
+    }
+}
+
+/// A Headless Run (or retry, by `mode`). stdout gets only the summary line;
+/// everything else goes to `stderr`. With a Data Directory, or a
+/// `--report` path, the Run's Report is written at the end (a Report that
+/// cannot be written is a warning: `report=-`, the exit code stays).
+pub fn headless_run(
     inputs: &ConfigInputs,
     mode: RunMode,
-    sources: &[SourceArg],
+    options: &HeadlessOptions,
     deps: EngineDeps,
     data_dir: DataDir<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    let sources = options.sources.as_slice();
     let loaded = load(inputs);
     for problem in loaded.problems() {
         let _ = writeln!(stderr, "sftpuploader: config {problem}");
@@ -244,15 +281,15 @@ fn headless(
     } else {
         Console::plain(stderr)
     };
-    let result = runtime.block_on(async {
+    let (report, result) = runtime.block_on(async {
         let mut engine = Engine::new(deps).with_profiles(ProfileStore::for_inputs(inputs));
         if let Some(state) = state {
             engine = engine.with_state(state);
         }
         let mut handle = engine.start(RunRequest {
-            mode,
+            mode: mode.clone(),
             sources: selection(sources),
-            ..RunRequest::upload(config)
+            ..RunRequest::upload(config.clone())
         });
         let cancel = handle.cancel_token();
         let signals = tokio::spawn(async move {
@@ -262,13 +299,17 @@ fn headless(
         });
         let progress = handle.progress();
         let mut events = handle.events();
+        let mut collector = ReportCollector::default();
         let mut status_tick = tokio::time::interval(STATUS_EVERY);
         let mut progress_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
         loop {
             tokio::select! {
                 event = events.recv() => match event {
-                    Some(event) => logging::log_run_event(&event),
+                    Some(event) => {
+                        logging::log_run_event(&event);
+                        collector.observe(&event);
+                    }
                     None => break,
                 },
                 _ = status_tick.tick(), if console.has_status_line() => {
@@ -290,11 +331,27 @@ fn headless(
         drain(pane.as_ref(), &mut console);
         console.clear_status();
         signals.abort();
-        handle.join().await
+        let result = handle.join().await;
+        (collector.finish(&mode, &result), result)
     });
     drop(lock);
+    drop(console);
 
-    let _ = writeln!(stdout, "{}", summary_line(&result, None));
+    let report_path = options.report.clone().or_else(|| {
+        data_dir
+            .as_deref()
+            .map(|dir| default_report_path(&config, dir, result.run_id))
+    });
+    let written = report_path.and_then(|path| {
+        match report::write_file(&path, &report.render(config.report.format)) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                let _ = writeln!(stderr, "sftpuploader: warning: the Report: {e}");
+                None
+            }
+        }
+    });
+    let _ = writeln!(stdout, "{}", summary_line(&result, written.as_deref()));
     let _ = stdout.flush();
     result.exit_code.code()
 }
@@ -375,14 +432,20 @@ pub fn init_data_dir(inputs: &ConfigInputs, stdout: &mut dyn Write, stderr: &mut
     }
 }
 
-/// `--list-runs` for the Data Directory the configuration selects.
-pub fn list_runs_with(inputs: &ConfigInputs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+/// `--list-runs [--limit <n>]` for the Data Directory the configuration
+/// selects: the newest `limit` Runs, or all.
+pub fn list_runs_with(
+    inputs: &ConfigInputs,
+    limit: Option<usize>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
     let loaded = load(inputs);
     for problem in loaded.errors() {
         let _ = writeln!(stderr, "sftpuploader: config {problem}");
     }
     match loaded.into_config() {
-        Ok(config) => list_runs(&config.data_dir(), stdout, stderr),
+        Ok(config) => list_runs_limited(&config.data_dir(), limit, stdout, stderr),
         Err(_) => ExitCode::ConfigError.code(),
     }
 }
@@ -391,6 +454,16 @@ pub fn list_runs_with(inputs: &ConfigInputs, stdout: &mut dyn Write, stderr: &mu
 /// as tab-separated lines under a header. Exits 2 when there is no Data
 /// Directory or its database cannot be used.
 pub fn list_runs(data_dir: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    list_runs_limited(data_dir, None, stdout, stderr)
+}
+
+/// [`list_runs`], the newest `limit` Runs only.
+pub fn list_runs_limited(
+    data_dir: &Path,
+    limit: Option<usize>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
     if !data_dir.is_dir() {
         let _ = writeln!(stderr, "sftpuploader: {}", missing_data_dir(data_dir));
         return ExitCode::ConfigError.code();
@@ -406,7 +479,7 @@ pub fn list_runs(data_dir: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write
         stdout,
         "run_id\tstarted_at\tmode\tstatus\texit\tsucceeded\tskipped\tfailed\tstarted_by"
     );
-    for run in runs {
+    for run in runs.into_iter().take(limit.unwrap_or(usize::MAX)) {
         let started = run
             .started_at
             .format(&Rfc3339)
@@ -428,6 +501,113 @@ pub fn list_runs(data_dir: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write
     }
     let _ = stdout.flush();
     ExitCode::Ok.code()
+}
+
+/// `--export-run <run-id>`: writes the Report of a past Run (read from the
+/// Run History of the configured Data Directory) to `report`, else into
+/// `report.directory` under `report.file_name_pattern`, in `report.format`,
+/// and prints its path. An unknown or malformed id, or no Data Directory,
+/// exits 2.
+pub fn export_run(
+    inputs: &ConfigInputs,
+    run_id: &str,
+    report: Option<&Path>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let fail = |stderr: &mut dyn Write, message: String| {
+        let _ = writeln!(stderr, "sftpuploader: {message}");
+        ExitCode::ConfigError.code()
+    };
+    let Ok(run_id) = RunId::parse_str(run_id) else {
+        return fail(
+            stderr,
+            format!("{run_id} is not a run id (see --list-runs)"),
+        );
+    };
+    let loaded = load(inputs);
+    for problem in loaded.errors() {
+        let _ = writeln!(stderr, "sftpuploader: config {problem}");
+    }
+    let Ok(config) = loaded.into_config() else {
+        return ExitCode::ConfigError.code();
+    };
+    let data_dir = config.data_dir();
+    if !data_dir.is_dir() {
+        return fail(stderr, missing_data_dir(&data_dir));
+    }
+    let state = match StateStore::open_in(&data_dir) {
+        Ok(state) => state,
+        Err(e) => return fail(stderr, e.to_string()),
+    };
+    let built = match report::Report::from_history(&state, run_id) {
+        Ok(built) => built,
+        Err(e) => return fail(stderr, e.to_string()),
+    };
+    let path = report.map_or_else(
+        || default_report_path(&config, &data_dir, run_id),
+        Path::to_path_buf,
+    );
+    if let Err(e) = report::write_file(&path, &built.render(config.report.format)) {
+        return fail(stderr, e);
+    }
+    let _ = writeln!(stdout, "{}", path.display());
+    ExitCode::Ok.code()
+}
+
+/// `--check-connection`: connects once to the configured Destination
+/// (authentication, host-key pin, key exchange policy) and prints how.
+/// Exit 0 when it worked, 3 when it did not, 2 for configuration errors.
+pub fn check_connection(
+    inputs: &ConfigInputs,
+    deps: EngineDeps,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let loaded = load(inputs);
+    for problem in loaded.problems() {
+        let _ = writeln!(stderr, "sftpuploader: config {problem}");
+    }
+    let Ok(config) = loaded.into_config() else {
+        return ExitCode::ConfigError.code();
+    };
+    if config.sftp.host.as_deref().is_none_or(str::is_empty) {
+        let _ = writeln!(stderr, "sftpuploader: sftp.host is not set");
+        return ExitCode::ConfigError.code();
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            let _ = writeln!(stderr, "sftpuploader: cannot start the runtime: {e}");
+            return ExitCode::Internal.code();
+        }
+    };
+    let checked = runtime.block_on(sftpuploader_engine::connection::check_connection(
+        &*deps.remote,
+        &config.sftp,
+        &*deps.secrets,
+    ));
+    match checked {
+        Ok(check) => {
+            let _ = writeln!(stdout, "{check}");
+            ExitCode::Ok.code()
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "sftpuploader: {e}");
+            if let Some(key) = &e.presented_host_key {
+                let _ = writeln!(
+                    stderr,
+                    "sftpuploader: after checking it with the server's administrator, pin it: \
+                     sftp.host_key_fingerprint = \"{}\"",
+                    key.sha256
+                );
+            }
+            ExitCode::ConnectFailed.code()
+        }
+    }
 }
 
 /// How often the live status line is redrawn.

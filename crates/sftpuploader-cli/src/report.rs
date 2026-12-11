@@ -3,17 +3,22 @@
 //! paths, never uploaded. The terminal UI's History exports it with `J`
 //! (JSON) and `C` (CSV).
 //!
-//! The Run History keeps no Tool file outcomes and no rows for skipped
-//! files (they are only counted in `totals`), so a Report rebuilt from it
-//! has an empty `toolFiles` and lists recorded files only.
+//! A Headless Run writes its Report from its own events ([`ReportCollector`]):
+//! every file outcome, skipped ones included, and the Tool files. The Run
+//! History keeps no Tool file outcomes and no rows for skipped files (they
+//! are only counted in `totals`), so a Report rebuilt from it later
+//! (`--export-run`, History) has an empty `toolFiles` and lists recorded
+//! files only.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sftpuploader_core::config::{Config, ReportFormat};
-use sftpuploader_engine::state::{RunFileRecord, RunRecord, StateStore};
-use sftpuploader_engine::{FileOutcome, HistoryError, RunId, Totals};
+use sftpuploader_core::manifest::compare_paths;
+use sftpuploader_engine::data_dir::account_name;
+use sftpuploader_engine::state::{RunFileRecord, RunRecord, RunStatus, StateStore};
+use sftpuploader_engine::{FileOutcome, HistoryError, RunEvent, RunId, RunMode, RunResult, Totals};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -25,6 +30,91 @@ pub const REPORT_VERSION: u32 = 1;
 pub struct Report {
     pub run: RunRecord,
     pub files: Vec<RunFileRecord>,
+    pub tool_files: Vec<ToolFileRecord>,
+}
+
+/// The final outcome of one Tool file (Manifest, Flat Manifest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolFileRecord {
+    pub source: String,
+    pub name: String,
+    pub outcome: FileOutcome,
+    pub reason: Option<String>,
+}
+
+/// Collects a running Run's final outcomes for its Report.
+#[derive(Debug, Default)]
+pub struct ReportCollector {
+    files: Vec<RunFileRecord>,
+    tool_files: Vec<ToolFileRecord>,
+}
+
+impl ReportCollector {
+    /// Notes `event` if it is a final file or Tool file outcome.
+    pub fn observe(&mut self, event: &RunEvent) {
+        match event {
+            RunEvent::FileOutcome {
+                source,
+                path,
+                outcome,
+                reason,
+                bytes_sent,
+                upload_time,
+            } if outcome.is_final() && *outcome != FileOutcome::Ignored => {
+                self.files.push(RunFileRecord {
+                    source: source.clone(),
+                    relative_path: path.clone(),
+                    outcome: *outcome,
+                    reason: reason.clone(),
+                    bytes_sent: *bytes_sent,
+                    upload_time: *upload_time,
+                });
+            }
+            RunEvent::ToolFile {
+                source,
+                name,
+                outcome,
+                reason,
+            } if outcome.is_final() => self.tool_files.push(ToolFileRecord {
+                source: source.clone(),
+                name: name.clone(),
+                outcome: *outcome,
+                reason: reason.clone(),
+            }),
+            _ => {}
+        }
+    }
+
+    /// The Report of the finished Run, files sorted by Source then path.
+    pub fn finish(mut self, mode: &RunMode, result: &RunResult) -> Report {
+        self.files.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| compare_paths(&a.relative_path, &b.relative_path))
+        });
+        let (mode, retry_of) = match mode {
+            RunMode::Upload => ("upload", None),
+            RunMode::DryRun => ("dryRun", None),
+            RunMode::Scan => ("scan", None),
+            RunMode::Retry { retry_of } => ("retry", Some(*retry_of)),
+        };
+        Report {
+            run: RunRecord {
+                run_id: result.run_id,
+                mode: mode.to_owned(),
+                retry_of,
+                started_by: account_name(),
+                machine: gethostname::gethostname().to_string_lossy().into_owned(),
+                started_at: result.started_at,
+                finished_at: Some(result.finished_at),
+                status: RunStatus::Finished,
+                exit_code: Some(result.exit_code.code()),
+                totals: result.totals,
+            },
+            files: self.files,
+            tool_files: self.tool_files,
+        }
+    }
 }
 
 impl Report {
@@ -32,7 +122,11 @@ impl Report {
     pub fn from_history(state: &StateStore, run_id: RunId) -> Result<Report, HistoryError> {
         let run = state.run(run_id)?.ok_or(HistoryError::UnknownRun(run_id))?;
         let files = state.run_files(run_id)?;
-        Ok(Report { run, files })
+        Ok(Report {
+            run,
+            files,
+            tool_files: Vec::new(),
+        })
     }
 
     /// Pretty JSON with a trailing newline.
@@ -64,15 +158,24 @@ impl Report {
                     upload_time_ms: f.upload_time.map(|d| d.as_millis()),
                 })
                 .collect(),
-            tool_files: Vec::new(),
+            tool_files: self
+                .tool_files
+                .iter()
+                .map(|t| JsonToolFile {
+                    source: &t.source,
+                    name: &t.name,
+                    outcome: t.outcome,
+                    reason: t.reason.as_deref(),
+                })
+                .collect(),
         };
         let mut text = serde_json::to_string_pretty(&json).expect("a Report serializes");
         text.push('\n');
         text
     }
 
-    /// RFC 4180 CSV (CRLF line ends), one row per file; `Kind` is `File`
-    /// (`Tool` rows would carry Tool files, which the Run History lacks).
+    /// RFC 4180 CSV (CRLF line ends), one row per file (`Kind` = `File`),
+    /// then one per Tool file (`Kind` = `Tool`, its name as the path).
     pub fn to_csv(&self) -> String {
         let mut out = String::from("Kind,Source,Path,Outcome,Reason,BytesSent,UploadTimeMs\r\n");
         for file in &self.files {
@@ -88,6 +191,16 @@ impl Report {
                 file.upload_time
                     .map(|d| d.as_millis().to_string())
                     .unwrap_or_default(),
+            );
+        }
+        for tool in &self.tool_files {
+            let _ = write!(
+                out,
+                "Tool,{},{},{},{},,\r\n",
+                csv_field(&tool.source),
+                csv_field(&tool.name),
+                outcome_name(tool.outcome),
+                csv_field(tool.reason.as_deref().unwrap_or("")),
             );
         }
         out
@@ -112,11 +225,26 @@ pub fn report_file_name(pattern: &str, run_id: RunId, format: ReportFormat) -> S
 /// `report.directory`, or `reports` in the Data Directory when unset
 /// ("auto": the Data Directory holds the Reports).
 pub fn report_directory(config: &Config) -> PathBuf {
+    report_directory_in(config, &config.data_dir())
+}
+
+/// [`report_directory`] for the Data Directory `data_dir`.
+pub fn report_directory_in(config: &Config, data_dir: &Path) -> PathBuf {
     config
         .report
         .directory
         .clone()
-        .unwrap_or_else(|| config.data_dir().join("reports"))
+        .unwrap_or_else(|| data_dir.join("reports"))
+}
+
+/// Where a Run's Report goes by default: [`report_directory_in`] under
+/// `report.file_name_pattern`.
+pub fn default_report_path(config: &Config, data_dir: &Path, run_id: RunId) -> PathBuf {
+    report_directory_in(config, data_dir).join(report_file_name(
+        &config.report.file_name_pattern,
+        run_id,
+        config.report.format,
+    ))
 }
 
 /// Writes the Report of `run_id` into [`report_directory`] under
@@ -179,7 +307,16 @@ struct JsonReport<'a> {
     report_version: u32,
     run: JsonRun<'a>,
     files: Vec<JsonFile<'a>>,
-    tool_files: Vec<()>,
+    tool_files: Vec<JsonToolFile<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonToolFile<'a> {
+    source: &'a str,
+    name: &'a str,
+    outcome: FileOutcome,
+    reason: Option<&'a str>,
 }
 
 #[derive(Serialize)]
