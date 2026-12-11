@@ -4,6 +4,7 @@ pub mod archive;
 pub mod config;
 pub mod hash;
 pub mod manifest;
+pub mod packaging;
 pub mod run;
 pub mod zip;
 

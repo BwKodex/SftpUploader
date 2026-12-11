@@ -789,13 +789,15 @@ fn member_digest(built: &BuiltArchive) -> String {
 
 /// The Manifest node of a built Archive.
 fn archive_node(archive: &PlannedArchive, built: BuiltArchive) -> ManifestNode {
-    let node = ManifestNode::archive(
+    let mut node = ManifestNode::archive(
         archive.path.clone(),
         built.size,
         built.sha256,
         built.members,
-    )
-    .with_rule(archive.rule.clone());
+    );
+    if let Some(rule) = &archive.rule {
+        node = node.with_rule(rule.clone());
+    }
     match &archive.entry_base {
         Some(base) => node.with_entry_base(base.clone()),
         None => node,

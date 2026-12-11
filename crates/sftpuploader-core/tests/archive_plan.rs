@@ -124,7 +124,7 @@ archive_name = "{rule}/{date}.zip"
         )]
     );
     assert_eq!(as_is, ["keep.txt"]);
-    assert_eq!(plan.archives[0].rule, "logs");
+    assert_eq!(plan.archives[0].rule.as_deref(), Some("logs"));
 }
 
 #[test]

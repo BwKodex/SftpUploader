@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 pub use layers::{ConfigInputs, FlagSetting, Layer, LoadedConfig, Origin, load};
+pub(crate) use validate::compile as compile_pattern;
 pub use validate::{Problem, Severity, check_pattern};
 
 /// The newest `schema_version` this tool understands.
