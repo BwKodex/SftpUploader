@@ -411,6 +411,12 @@ impl RunHandle {
         self.cancel.clone()
     }
 
+    /// True once the Run's task has ended (also after a panic, when no
+    /// `Finished` event comes); [`RunHandle::join`] then returns at once.
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
     /// Waits for the Run to end. A panic inside the Run becomes exit code 70.
     pub async fn join(self) -> RunResult {
         match self.task.await {

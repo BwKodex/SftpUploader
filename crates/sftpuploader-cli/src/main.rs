@@ -19,7 +19,7 @@ use sftpuploader_engine::{EngineDeps, RunId};
 /// Configuration or environment error (docs/spec/parity-and-cli.md).
 const EXIT_CONFIG: u8 = 2;
 const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
-                     [--headless | --retry-failed <run-id> | --validate-config | --list-runs \
+                     [--headless | --tui | --retry-failed <run-id> | --validate-config | --list-runs \
                      | --init-data-dir | --list-secrets | --set-secret <name> | --clear-secret <name>] \
                      [--config <path>] [--data-dir <path>] [--log-level <level>]\n       \
                      sftpuploader print-scheduler-sample <systemd|cron|launchd|task-scheduler|wrapper>";
@@ -29,6 +29,7 @@ const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
 struct Args {
     headless: bool,
     retry_failed: Option<String>,
+    tui: bool,
     validate_config: bool,
     list_runs: bool,
     init_data_dir: bool,
@@ -48,6 +49,7 @@ fn parse(args: &[String]) -> Option<Args> {
         match arg.as_str() {
             "--headless" => parsed.headless = true,
             "--retry-failed" => parsed.retry_failed = Some(iter.next()?.clone()),
+            "--tui" => parsed.tui = true,
             "--validate-config" => parsed.validate_config = true,
             "--list-runs" => parsed.list_runs = true,
             "--init-data-dir" => parsed.init_data_dir = true,
@@ -64,6 +66,7 @@ fn parse(args: &[String]) -> Option<Args> {
     let actions = [
         parsed.headless,
         parsed.retry_failed.is_some(),
+        parsed.tui,
         parsed.validate_config,
         parsed.list_runs,
         parsed.init_data_dir,
@@ -125,6 +128,16 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_CONFIG);
     };
     let inputs = parsed.config_inputs();
+    if parsed.tui {
+        // The terminal UI owns the terminal: nothing goes to stdout.
+        let code = sftpuploader_cli::tui::run_tui(
+            inputs,
+            deps(),
+            sftpuploader_cli::tui::PageId::Upload,
+            &mut std::io::stderr(),
+        );
+        return ExitCode::from(code);
+    }
     if let Some(code) = secrets_action(&parsed, &inputs) {
         return ExitCode::from(code);
     }
