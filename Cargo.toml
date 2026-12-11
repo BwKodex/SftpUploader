@@ -47,6 +47,13 @@ regex = "1"
 # is new, so upgrades are deliberate and re-run the container tier.
 russh = "=0.66.1"
 russh-sftp = "=4.0.0"
+# Legacy PEM key decryption and MD5 host-key fingerprints (the versions russh
+# already pulls in).
+aes = "0.9"
+cbc = { version = "0.2", features = ["block-padding"] }
+des = "0.9"
+md5 = "0.8"
+data-encoding = "2"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 # Secret Store (docs/spec/state-secrets-config.md). aes-gcm 0.10 / hkdf 0.12
 # stay on the sha2 0.10 line used for hashing.
@@ -65,7 +72,12 @@ futures-util = { version = "0.3", default-features = false }
 # Zip reader for restore (core); also the standard reader in the zip tests.
 # Stored entries only until deflate lands (#35 enables a deflate feature).
 zip = { version = "9", default-features = false }
+# Terminal UI (docs/spec/ui.md): ratatui on crossterm 0.29 (re-exported as
+# `ratatui::crossterm`, so the two never disagree on versions).
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
 # Test-only
+insta = "1"
+portable-pty = "0.9"
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
 

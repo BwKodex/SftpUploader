@@ -1,25 +1,26 @@
 //! The `sftpuploader` binary. Walking skeleton: `--version`, `--help`,
 //! `--validate-config`, a `--headless` Run, `--list-runs` and
-//! `--init-data-dir`, with
+//! `--init-data-dir`, `--retry-failed <run-id>`, with
 //! `--config <path>`, `--data-dir <path>` and `--log-level <level>`; the full flag set (docs/spec/parity-and-cli.md) comes
 //! with the CLI ticket.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use sftpuploader_core::config::{ConfigInputs, FlagSetting};
-use sftpuploader_engine::EngineDeps;
 use sftpuploader_engine::clock::SystemClock;
 use sftpuploader_engine::secrets::LayeredSecrets;
 use sftpuploader_engine::sftp::SftpRemote;
 use sftpuploader_engine::source::DefaultSourceFactory;
+use sftpuploader_engine::{EngineDeps, RunId};
 
 /// Configuration or environment error (docs/spec/parity-and-cli.md).
 const EXIT_CONFIG: u8 = 2;
 const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
-                     [--headless | --validate-config | --list-runs | --init-data-dir \
-                     | --list-secrets | --set-secret <name> | --clear-secret <name>] \
+                     [--headless | --tui | --retry-failed <run-id> | --validate-config | --list-runs \
+                     | --init-data-dir | --list-secrets | --set-secret <name> | --clear-secret <name>] \
                      [--config <path>] [--data-dir <path>] [--log-level <level>]\n       \
                      sftpuploader print-scheduler-sample <systemd|cron|launchd|task-scheduler|wrapper>\n       \
                      sftpuploader restore --from <dir> --to <dir> [--dry-run]";
@@ -28,6 +29,8 @@ const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
 #[derive(Default)]
 struct Args {
     headless: bool,
+    retry_failed: Option<String>,
+    tui: bool,
     validate_config: bool,
     list_runs: bool,
     init_data_dir: bool,
@@ -46,6 +49,8 @@ fn parse(args: &[String]) -> Option<Args> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--headless" => parsed.headless = true,
+            "--retry-failed" => parsed.retry_failed = Some(iter.next()?.clone()),
+            "--tui" => parsed.tui = true,
             "--validate-config" => parsed.validate_config = true,
             "--list-runs" => parsed.list_runs = true,
             "--init-data-dir" => parsed.init_data_dir = true,
@@ -61,6 +66,8 @@ fn parse(args: &[String]) -> Option<Args> {
     }
     let actions = [
         parsed.headless,
+        parsed.retry_failed.is_some(),
+        parsed.tui,
         parsed.validate_config,
         parsed.list_runs,
         parsed.init_data_dir,
@@ -119,12 +126,26 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    if args.iter().any(|a| a == "--retry-failed") && args.iter().any(|a| a == "--dry-run") {
+        eprintln!("sftpuploader: --retry-failed cannot be combined with --dry-run");
+        return ExitCode::from(EXIT_CONFIG);
+    }
     let Some(parsed) = parse(&args) else {
         eprintln!("sftpuploader: unsupported arguments: {}", args.join(" "));
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_CONFIG);
     };
     let inputs = parsed.config_inputs();
+    if parsed.tui {
+        // The terminal UI owns the terminal: nothing goes to stdout.
+        let code = sftpuploader_cli::tui::run_tui(
+            inputs,
+            deps(),
+            sftpuploader_cli::tui::PageId::Upload,
+            &mut std::io::stderr(),
+        );
+        return ExitCode::from(code);
+    }
     if let Some(code) = secrets_action(&parsed, &inputs) {
         return ExitCode::from(code);
     }
@@ -133,6 +154,19 @@ fn main() -> ExitCode {
         sftpuploader_cli::list_runs_with(&inputs, stdout, stderr)
     } else if parsed.init_data_dir {
         sftpuploader_cli::init_data_dir(&inputs, stdout, stderr)
+    } else if let Some(id) = &parsed.retry_failed {
+        match RunId::parse_str(id) {
+            Ok(retry_of) => {
+                sftpuploader_cli::retry_failed_shared(&inputs, retry_of, deps(), stdout, stderr)
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    stderr,
+                    "sftpuploader: {id} is not a run id (see --list-runs)"
+                );
+                EXIT_CONFIG
+            }
+        }
     } else if parsed.validate_config {
         sftpuploader_cli::validate_config(&inputs, stdout)
     } else {

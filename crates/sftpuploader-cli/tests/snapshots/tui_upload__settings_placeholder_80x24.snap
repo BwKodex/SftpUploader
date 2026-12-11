@@ -1,0 +1,28 @@
+---
+source: crates/sftpuploader-cli/tests/tui_upload.rs
+expression: "f.screen(80, 24)"
+---
+ F9 Upload   F10 History   F11 Settings   F12 Help                 SftpUploader 
+┌ Settings ────────────────────────────────────────────────────────────────────┐
+│The Settings page is not available yet.                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+^Q quit
