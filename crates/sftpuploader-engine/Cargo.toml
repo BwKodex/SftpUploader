@@ -22,7 +22,7 @@ hex.workspace = true
 time.workspace = true
 uuid.workspace = true
 tokio.workspace = true
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io", "io-util"] }
 async-trait.workspace = true
 zeroize.workspace = true
 gethostname.workspace = true
@@ -50,6 +50,7 @@ nix.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true
+peak_alloc.workspace = true
 zip.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

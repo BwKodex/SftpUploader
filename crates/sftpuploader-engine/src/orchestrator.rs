@@ -23,6 +23,7 @@ use sftpuploader_core::run::{ExitCode, FileOutcome};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
+use tokio_util::io::SyncIoBridge;
 use tokio_util::sync::CancellationToken;
 
 use crate::archives::{self, BuiltArchive, Staging};
@@ -670,20 +671,13 @@ impl Run {
         // The Manifest never claims more than the Upload State holds.
         self.flush_state().await;
         self.phase(Phase::Manifest, Some(name));
-        let problems = Problems {
-            failures: &failures,
-            deferred: &deferred,
+        let content = ManifestContent {
+            failures,
+            deferred,
+            nodes,
         };
-        self.upload_manifest(
-            config,
-            &remote_dir,
-            kind,
-            problems,
-            &nodes,
-            session,
-            &mut known_dirs,
-        )
-        .await;
+        self.upload_manifest(config, &remote_dir, kind, content, session, &mut known_dirs)
+            .await;
         Ok(())
     }
 
@@ -1015,14 +1009,15 @@ impl Run {
         size == stored.size && sha256.eq_ignore_ascii_case(&stored.sha256)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Streams the Manifest to the Destination while it is written: the
+    /// writer runs on a blocking thread into a bounded pipe, so a large
+    /// Source's Manifest never sits in memory whole.
     async fn upload_manifest(
         &mut self,
         config: &SourceConfig,
         remote_dir: &str,
         kind: RunKind,
-        problems: Problems<'_>,
-        nodes: &[ManifestNode],
+        content: ManifestContent,
         session: &mut dyn RemoteSession,
         known_dirs: &mut HashSet<String>,
     ) {
@@ -1037,7 +1032,7 @@ impl Run {
         self.emit(tool_file(FileOutcome::Uploading, None));
         let header = ManifestHeader {
             source: source.to_owned(),
-            complete: problems.failures.is_empty() && problems.deferred.is_empty(),
+            complete: content.failures.is_empty() && content.deferred.is_empty(),
             run_id: self.run_id,
             started_at: self.started_at,
             completed_at: self.deps.clock.now(),
@@ -1051,28 +1046,30 @@ impl Run {
                 encoder: None,
             }),
         };
-        let mut json = Vec::new();
-        write_manifest(
-            &mut json,
-            &header,
-            problems.failures,
-            problems.deferred,
-            || nodes.iter(),
-        )
-        .expect("writing to memory cannot fail");
-
         let target = join_remote(remote_dir, &json_name);
         let acked = AckedBytes::new();
+        let strategy = self.config.sftp.upload_strategy;
         let result = async {
             ensure_dir(session, known_dirs, remote_dir).await?;
-            put(
-                session,
-                &target,
-                &mut json.as_slice(),
-                self.config.sftp.upload_strategy,
-                &acked,
-            )
-            .await
+            let (mut reader, writer) = tokio::io::duplex(MANIFEST_PIPE_BYTES);
+            let handle = tokio::runtime::Handle::current();
+            let writing = tokio::task::spawn_blocking(move || {
+                let out = SyncIoBridge::new_with_handle(writer, handle);
+                write_manifest(out, &header, &content.failures, &content.deferred, || {
+                    content.nodes.iter()
+                })
+            });
+            let uploaded = put(session, &target, &mut reader, strategy, &acked).await;
+            // An upload that stopped early closes the pipe, which ends the writer.
+            drop(reader);
+            let written = writing
+                .await
+                .map_err(|e| RemoteError::failed(format!("writing the Manifest: {e}")))
+                .and_then(|r| {
+                    r.map_err(|e| RemoteError::failed(format!("writing the Manifest: {e}")))
+                });
+            uploaded?;
+            written
         }
         .await;
         match result {
@@ -1085,11 +1082,15 @@ impl Run {
     }
 }
 
-/// What a Source's Manifest lists besides its objects.
-#[derive(Clone, Copy)]
-struct Problems<'a> {
-    failures: &'a [Problem],
-    deferred: &'a [Problem],
+/// Pipe buffer between the Manifest writer and its upload.
+const MANIFEST_PIPE_BYTES: usize = 64 * 1024;
+
+/// What a Source's Manifest lists, owned by the writer thread.
+struct ManifestContent {
+    failures: Vec<Problem>,
+    deferred: Vec<Problem>,
+    /// Sorted by `compare_paths`.
+    nodes: Vec<ManifestNode>,
 }
 
 /// What Too Recent holds back in this Run.
