@@ -41,6 +41,7 @@ tokio-util = "0.7"
 async-trait = "0.1"
 zeroize = "1"
 gethostname = "1"
+regex = "1"
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"

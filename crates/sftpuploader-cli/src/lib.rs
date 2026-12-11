@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use sftpuploader_core::config::Config;
+use sftpuploader_core::config::{ConfigInputs, LoadedConfig, Severity, load};
 use sftpuploader_core::run::ExitCode;
 use sftpuploader_engine::{Engine, EngineDeps, FileOutcome, RunEvent, RunRequest, RunResult};
 
@@ -30,19 +30,30 @@ pub fn run_headless(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let config = match std::fs::read_to_string(config_path)
-        .map_err(|e| e.to_string())
-        .and_then(|text| Config::from_toml_str(&text).map_err(|e| e.to_string()))
-    {
+    run_headless_with(
+        &ConfigInputs::from_process(Some(config_path.to_path_buf()), None),
+        deps,
+        stdout,
+        stderr,
+    )
+}
+
+/// [`run_headless`] with explicit configuration inputs (layers, environment,
+/// flags). Configuration errors exit 2 before anything runs; warnings go to
+/// `stderr`.
+pub fn run_headless_with(
+    inputs: &ConfigInputs,
+    deps: EngineDeps,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let loaded = load(inputs);
+    for problem in loaded.problems() {
+        let _ = writeln!(stderr, "sftpuploader: config {problem}");
+    }
+    let config = match loaded.into_config() {
         Ok(config) => config,
-        Err(e) => {
-            let _ = writeln!(
-                stderr,
-                "sftpuploader: config {}: {e}",
-                config_path.display()
-            );
-            return ExitCode::ConfigError.code();
-        }
+        Err(_) => return ExitCode::ConfigError.code(),
     };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -98,4 +109,40 @@ fn log_event(stderr: &mut dyn Write, event: &RunEvent) {
         _ => return,
     };
     let _ = writeln!(stderr, "{line}");
+}
+
+/// `--validate-config`: prints every problem to `stdout` (errors first, then
+/// warnings) and a count line. Returns 2 when there are errors, else 0.
+pub fn validate_config(inputs: &ConfigInputs, stdout: &mut dyn Write) -> u8 {
+    let loaded = load(inputs);
+    let _ = write_validation(&loaded, stdout);
+    let _ = stdout.flush();
+    if loaded.has_errors() {
+        ExitCode::ConfigError.code()
+    } else {
+        ExitCode::Ok.code()
+    }
+}
+
+fn write_validation(loaded: &LoadedConfig, out: &mut dyn Write) -> std::io::Result<()> {
+    for problem in loaded.problems() {
+        writeln!(out, "{problem}")?;
+    }
+    let count = |severity| {
+        loaded
+            .problems()
+            .iter()
+            .filter(|p| p.severity == severity)
+            .count()
+    };
+    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let where_ = loaded
+        .machine_config_path()
+        .map_or_else(|| "defaults".to_owned(), |p| p.display().to_string());
+    writeln!(
+        out,
+        "config {where_}: {}, {}",
+        plural(count(Severity::Error), "error"),
+        plural(count(Severity::Warning), "warning"),
+    )
 }

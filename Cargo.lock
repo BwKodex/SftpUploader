@@ -835,9 +835,11 @@ version = "2026.12.0"
 dependencies = [
  "hex",
  "jsonschema",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "time",
  "toml",
  "uuid",
