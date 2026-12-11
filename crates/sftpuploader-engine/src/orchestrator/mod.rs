@@ -21,7 +21,7 @@ mod transfer;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sftpuploader_core::archive::PlannedArchive;
@@ -624,11 +624,13 @@ impl Run {
         let (plans, known) = self
             .plan(name, &remote_dir, source, &loose, &wanted)
             .await?;
-        let present: HashSet<String> = files
-            .iter()
-            .map(|f| f.relative_path.clone())
-            .chain(packaging.archives.iter().map(|a| a.path.clone()))
-            .collect();
+        let present: Arc<HashSet<String>> = Arc::new(
+            files
+                .iter()
+                .map(|f| f.relative_path.clone())
+                .chain(packaging.archives.iter().map(|a| a.path.clone()))
+                .collect(),
+        );
         self.record_listing(name, &remote_dir, &present);
         let mut nodes = Self::moved_away_nodes(&known, &present);
         let deferred = self.defer(name, &files, &packaging, &held, &known, &mut nodes, &wanted);
@@ -743,7 +745,7 @@ impl Run {
 
     /// Starts (or ends) the Missing time of this Source's stored entries and
     /// forgets those Missing for longer than `state.missing_retention_days`.
-    fn record_listing(&self, name: &str, remote_dir: &str, present: &HashSet<String>) {
+    fn record_listing(&self, name: &str, remote_dir: &str, present: &Arc<HashSet<String>>) {
         let Some(state) = &self.ctx.state else {
             return;
         };
@@ -753,7 +755,7 @@ impl Run {
             &key.destination,
             &key.remote_path,
             &key.source,
-            present.clone(),
+            Arc::clone(present),
             at,
             at - days(self.config.state.missing_retention_days),
         );

@@ -404,7 +404,7 @@ impl StateStore {
         destination: &str,
         remote_path: &str,
         source: &str,
-        present: HashSet<String>,
+        present: Arc<HashSet<String>>,
         at: OffsetDateTime,
         forget_before: OffsetDateTime,
     ) {
@@ -837,7 +837,7 @@ enum Row {
         destination: String,
         remote_path: String,
         source: String,
-        present: HashSet<String>,
+        present: Arc<HashSet<String>>,
         at_ns: i64,
         forget_before_ns: i64,
     },
@@ -1087,27 +1087,30 @@ fn write_batch(db: &mut Connection, rows: Vec<Row>) -> Result<(), StateError> {
                 at_ns,
                 forget_before_ns,
             } => {
-                let stored: Vec<(String, bool, bool)> = tx
-                    .prepare_cached(
-                        "SELECT relative_path, missing_since_ns IS NOT NULL, moved_away \
-                         FROM files WHERE destination = ?1 AND remote_path = ?2 AND source = ?3",
-                    )?
-                    .query_map(params![destination, remote_path, source], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })?
-                    .collect::<Result<_, _>>()?;
+                // Only the entries that change are held: present again
+                // (neither Missing nor Moved Away from now on) or newly
+                // absent (Missing from now on, unless Moved Away).
+                let mut changes: Vec<(String, Option<i64>)> = Vec::new();
+                let mut select = tx.prepare_cached(
+                    "SELECT relative_path, missing_since_ns IS NOT NULL OR moved_away <> 0 \
+                     FROM files WHERE destination = ?1 AND remote_path = ?2 AND source = ?3",
+                )?;
+                let mut rows = select.query(params![destination, remote_path, source])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(0)?;
+                    let flagged: bool = row.get(1)?;
+                    match (present.contains(&path), flagged) {
+                        (true, true) => changes.push((path, None)),
+                        (false, false) => changes.push((path, Some(at_ns))),
+                        _ => {}
+                    }
+                }
+                drop(rows);
                 let mut mark = tx.prepare_cached(
                     "UPDATE files SET missing_since_ns = ?5, moved_away = 0 WHERE \
                      destination = ?1 AND remote_path = ?2 AND source = ?3 AND relative_path = ?4",
                 )?;
-                for (path, missing, moved_away) in stored {
-                    // Present again: neither Missing nor Moved Away. Absent:
-                    // Missing from now on, unless it was Moved Away.
-                    let since = match (present.contains(&path), missing || moved_away) {
-                        (true, true) => None,
-                        (false, false) => Some(at_ns),
-                        _ => continue,
-                    };
+                for (path, since) in changes {
                     mark.execute(params![destination, remote_path, source, path, since])?;
                 }
                 tx.prepare_cached(
