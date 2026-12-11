@@ -150,11 +150,15 @@ fn e_exports_the_plan_summary_to_the_typed_path() {
     assert!(screen.contains("plan-summary-"), "{screen}");
     // While typing, letters are text, not commands (r would start a Run).
     f.tui.press(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    let target = f.dir.path().join("out").join("plan?.json");
+    let target = f.dir.path().join("out").join("plan.json");
     for c in target.to_string_lossy().chars() {
         f.char(c);
     }
+    // `?` is typed as text too, not opened as help (erased again: Windows
+    // refuses it in file names).
+    f.char('?');
     assert!(f.tui.tip().is_none());
+    f.key(KeyCode::Backspace);
     assert!(!f.tui.context().runner.is_running());
     f.key(KeyCode::Enter);
     let json: serde_json::Value =
