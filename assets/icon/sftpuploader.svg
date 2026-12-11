@@ -4,7 +4,6 @@
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b2e31"/><stop offset="1" stop-color="#191a1b"/></linearGradient>
     <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffc766"/><stop offset=".45" stop-color="#f5a02a"/><stop offset="1" stop-color="#b85f00"/></linearGradient>
     <linearGradient id="amberEdge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe2a8"/><stop offset="1" stop-color="#e8820c"/></linearGradient>
-    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#1e7fe0"/><stop offset=".5" stop-color="#6cc0ff"/><stop offset="1" stop-color="#1e7fe0"/></linearGradient>
     <filter id="glow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="14"/></filter>
     <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="18"/></filter>
   </defs>
@@ -18,9 +17,4 @@
   <path d="M512 176 L338 398 H452 V640 H572 V398 H686 Z" fill="#000" fill-opacity=".45" filter="url(#shadow)" transform="translate(0 16)"/>
   <path d="M512 176 L338 398 H452 V640 H572 V398 H686 Z" fill="url(#amber)" stroke="url(#amberEdge)" stroke-width="22" stroke-linejoin="round"/>
   <path d="M512 226 L400 366 M478 420 V610" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="12" stroke-linecap="round"/>
-  <!-- pulse -->
-  <path d="M96 548 H352 L392 506 L432 586 L492 330 L556 700 L604 520 L640 548 H928" fill="none" stroke="#46a6ff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round" opacity=".75" filter="url(#glow)"/>
-  <path d="M96 548 H352 L392 506 L432 586 L492 330 L556 700 L604 520 L640 548 H928" fill="none" stroke="#0b2a4a" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" opacity=".55"/>
-  <path d="M96 548 H352 L392 506 L432 586 L492 330 L556 700 L604 520 L640 548 H928" fill="none" stroke="url(#blue)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M96 548 H352 L392 506 L432 586 L492 330 L556 700 L604 520 L640 548 H928" fill="none" stroke="#d6efff" stroke-opacity=".8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
