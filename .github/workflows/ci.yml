@@ -28,7 +28,9 @@ jobs:
     name: Format
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
       - name: Install pinned toolchain
         run: rustup toolchain install
       - run: cargo fmt --all --check
@@ -47,7 +49,9 @@ jobs:
             os: windows-2022
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
       - name: Install pinned toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -67,7 +71,9 @@ jobs:
     name: Dependency audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
       - name: Install pinned toolchain
         run: rustup toolchain install
       - uses: taiki-e/install-action@v2
