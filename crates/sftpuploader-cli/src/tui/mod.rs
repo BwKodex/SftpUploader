@@ -8,6 +8,8 @@
 //! starts Runs and [`Context`] is what every page shares.
 
 pub mod app;
+pub mod help;
+pub mod input;
 pub mod log;
 pub mod pages;
 pub mod runner;

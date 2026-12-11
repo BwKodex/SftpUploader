@@ -1,0 +1,28 @@
+---
+source: crates/sftpuploader-cli/tests/tui_help.rs
+expression: "f.screen(80, 24)"
+---
+ F9 Upload   F10 History   F11 Settings   F12 Help                 SftpUploader 
+Idle 1 of 2 Sources selected                                                    
+Last Dry Run: exit 0  ✓ 0 succeeded  ⊘ 0 skipped  ✗ 0 failed                    
+┌ Plan Summary P files  E export ──────────────────────────────────────────────┐
+│alpha  upload as-is  3 files, 2.0 KiB                                         │
+│  ignored 0  kept 0 files, 0 B                                                │
+│  default-routed 3 files, 2.0 KiB -> as-is                                    │
+│    hello.txt  1 file, 11 B                                                   │
+│    sub/b.bin  1 file, 2.0 KiB                                                │
+│    zz-fail.txt  1 file, 4 B                                                  │
+│No warnings.                                                                  │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ Log ─────────────────────────────────────────────────────────────────────────┐
+│Dry Run started                                                               │
+│alpha: scanning                                                               │
+│alpha: scanned 3 files, 2.0 KiB                                               │
+│alpha: planning                                                               │
+│finished: succeeded=0 skipped=0 failed=0 exit=0                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+^Q quit  ? help  R run  D dry run  S scan  X cancel  T retry  P plan  E export p

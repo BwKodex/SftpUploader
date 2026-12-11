@@ -31,4 +31,4 @@ Last Upload: exit 1  ✓ 2 succeeded  ⊘ 0 skipped  ✗ 1 failed
 │alpha: manifest                                                                                                       │
 │warning: finished: succeeded=2 skipped=0 failed=1 exit=1                                                              │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-^Q quit  R run  D dry run  S scan  X cancel  T retry  1-4 filter  Space source  L log
+^Q quit  ? help  R run  D dry run  S scan  X cancel  T retry  P plan  E export plan  1-4 filter  Space source  L log  En

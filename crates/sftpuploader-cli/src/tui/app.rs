@@ -13,7 +13,7 @@ use sftpuploader_engine::{EngineDeps, RunEvent};
 
 use super::Context;
 use super::log::Log;
-use super::pages::{self, Page, PageId};
+use super::pages::{self, Page, PageId, Tip};
 use super::runner::Runner;
 use super::terminal::{MIN_HEIGHT, MIN_WIDTH, fits};
 use super::theme::Theme;
@@ -58,6 +58,8 @@ pub struct Tui {
     current: PageId,
     size: (u16, u16),
     quit: Quit,
+    /// The `?` help text being shown; any key closes it.
+    tip: Option<Tip>,
 }
 
 impl Tui {
@@ -76,6 +78,7 @@ impl Tui {
             current: setup.start_page,
             size: setup.size,
             quit: Quit::No,
+            tip: None,
         }
     }
 
@@ -85,6 +88,18 @@ impl Tui {
 
     pub fn current_page(&self) -> PageId {
         self.current
+    }
+
+    /// The `?` help text on screen, if any.
+    pub fn tip(&self) -> Option<&Tip> {
+        self.tip.as_ref()
+    }
+
+    fn page(&self) -> Option<&dyn Page> {
+        self.pages
+            .iter()
+            .find(|p| p.id() == self.current)
+            .map(|p| &**p)
     }
 
     /// True once the terminal UI should close.
@@ -125,15 +140,25 @@ impl Tui {
             }
             return;
         }
+        if self.tip.take().is_some() {
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('q' | 'Q'))
         {
             self.request_quit();
             return;
         }
-        if let Some(page) = PageId::ALL.into_iter().find(|p| p.key() == key.code) {
-            self.current = page;
-            return;
+        let editing = self.page().is_some_and(|p| p.captures_keys());
+        if !editing {
+            if key.code == KeyCode::Char('?') {
+                self.tip = self.page().map(|p| p.tip(&self.ctx));
+                return;
+            }
+            if let Some(page) = PageId::ALL.into_iter().find(|p| p.key() == key.code) {
+                self.current = page;
+                return;
+            }
         }
         let current = self.current;
         if let Some(page) = self.pages.iter_mut().find(|p| p.id() == current) {
@@ -211,9 +236,37 @@ impl Tui {
             page.render(frame, body, &self.ctx);
         }
         self.render_hints(frame, hints);
+        if let Some(tip) = &self.tip {
+            self.render_tip(frame, body, tip);
+        }
         if let Quit::Asking(reason) = self.quit {
             self.render_question(frame, area, reason);
         }
+    }
+
+    fn render_tip(&self, frame: &mut Frame, area: Rect, tip: &Tip) {
+        let theme = &self.ctx.theme;
+        let width = area.width.saturating_sub(8).min(70);
+        let inner_width = usize::from(width.saturating_sub(2).max(1));
+        // Wrapped rows (an estimate by width) plus the closing hint.
+        let rows = tip.text.chars().count().div_ceil(inner_width) + 2;
+        let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(area.height);
+        let box_area = centered(area, width, height);
+        let block = theme
+            .block()
+            .title(format!(" {} ", tip.title))
+            .title_style(theme.accent())
+            .border_style(theme.accent());
+        let text = vec![
+            Line::raw(tip.text.clone()),
+            Line::raw(""),
+            Line::styled("Any key closes this.", theme.dim()),
+        ];
+        frame.render_widget(Clear, box_area);
+        frame.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: true }).block(block),
+            box_area,
+        );
     }
 
     fn render_tabs(&self, frame: &mut Frame, area: Rect) {
@@ -245,7 +298,7 @@ impl Tui {
             .map_or(&[][..], |p| p.key_hints());
         let mut spans = Vec::new();
         // Quit first: a narrow terminal cuts the end of the line.
-        for (key, what) in [("^Q", "quit")].iter().chain(page_hints) {
+        for (key, what) in [("^Q", "quit"), ("?", "help")].iter().chain(page_hints) {
             spans.push(Span::styled(
                 *key,
                 Style::new().add_modifier(Modifier::BOLD),

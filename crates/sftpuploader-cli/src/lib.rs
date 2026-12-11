@@ -4,6 +4,7 @@
 pub mod console;
 pub mod diagnostics;
 pub mod dry_run;
+pub mod report;
 pub mod restore;
 pub mod scheduler_samples;
 pub mod secrets;

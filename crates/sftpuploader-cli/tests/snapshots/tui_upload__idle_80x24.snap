@@ -25,4 +25,4 @@ R uploads the selected Sources, D is a Dry Run, S a Scan
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-^Q quit  R run  D dry run  S scan  X cancel  T retry  1-4 filter  Space source
+^Q quit  ? help  R run  D dry run  S scan  X cancel  T retry  P plan  E export p
