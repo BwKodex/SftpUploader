@@ -4,6 +4,7 @@ pub mod archive;
 pub mod config;
 pub mod hash;
 pub mod manifest;
+pub mod mask;
 pub mod packaging;
 pub mod profile;
 pub mod restore;
