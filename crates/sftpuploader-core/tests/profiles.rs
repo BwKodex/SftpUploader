@@ -295,6 +295,85 @@ fn the_users_copy_of_a_machine_profile_in_use_can_be_deleted() {
     ));
 }
 
+#[test]
+fn a_duplicate_is_a_new_user_profile_at_version_one() {
+    let folders = Folders::new();
+    folders.put(ProfileScope::Machine, "slides.toml", SLIDES);
+    let machine = folders.store.load("slides").unwrap().profile;
+
+    let copy = folders.store.duplicate(&machine, "my-slides").unwrap();
+    assert_eq!(copy.scope, ProfileScope::User);
+    let loaded = folders.store.load("my-slides").unwrap();
+    assert_eq!(loaded.scope, ProfileScope::User);
+    assert_eq!(loaded.profile.name, "my-slides");
+    assert_eq!(loaded.profile.profile_version, 1);
+    assert_eq!(loaded.profile.rules, machine.rules);
+
+    // Never over a profile the user already has.
+    assert!(matches!(
+        folders.store.duplicate(&machine, "my-slides"),
+        Err(ProfileError::Exists { .. })
+    ));
+}
+
+#[test]
+fn export_writes_the_file_unchanged_and_import_file_reads_it_back() {
+    let folders = Folders::new();
+    folders.put(ProfileScope::Machine, "slides.toml", SLIDES);
+    let out = folders._tmp.path().join("shared.toml");
+    folders
+        .store
+        .export(ProfileScope::Machine, "slides", &out)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), SLIDES);
+    assert!(matches!(
+        folders.store.export(ProfileScope::User, "slides", &out),
+        Err(ProfileError::NotFound { .. })
+    ));
+
+    let imported = folders
+        .store
+        .import_file(&out, ProfileScope::User, false)
+        .unwrap();
+    assert_eq!(imported.profile.name, "slides");
+    assert_eq!(
+        folders.store.load("slides").unwrap().scope,
+        ProfileScope::User
+    );
+    assert!(matches!(
+        folders.store.import_file(
+            &folders._tmp.path().join("absent.toml"),
+            ProfileScope::User,
+            false
+        ),
+        Err(ProfileError::Io { .. })
+    ));
+}
+
+#[test]
+fn a_read_only_machine_folder_refuses_every_write() {
+    let folders = Folders::new();
+    folders.put(ProfileScope::Machine, "slides.toml", SLIDES);
+    let store = folders.store.clone().with_machine_writable(false);
+    let unused = config("[[source]]\nname = \"alpha\"\ndirectory = \"/a\"\n");
+    let profile = store.load("slides").unwrap().profile;
+    assert!(matches!(
+        store.delete("slides", ProfileScope::Machine, &unused),
+        Err(ProfileError::ReadOnly { .. })
+    ));
+    assert!(matches!(
+        store.save(&profile, ProfileScope::Machine),
+        Err(ProfileError::ReadOnly { .. })
+    ));
+    assert!(matches!(
+        store.import(SLIDES.as_bytes(), ProfileScope::Machine, true),
+        Err(ProfileError::ReadOnly { .. })
+    ));
+    assert_eq!(store.load("slides").unwrap().profile.profile_version, 3);
+    // The user's own folder stays writable.
+    store.save(&profile, ProfileScope::User).unwrap();
+}
+
 fn plan_paths(config: &Config, profile: &Profile, paths: &[&str]) -> Vec<(String, Vec<String>)> {
     let source = profile.apply_to(&config.source[0]);
     let packager = Packager::compile(config, &source).expect("valid rules");

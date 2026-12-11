@@ -26,12 +26,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
-use sftpuploader_core::config::edit::{
-    EditError, SettingView, SettingsEditor, required_capture, test_pattern,
-};
-use sftpuploader_core::config::settings::{self, Kind, SETTINGS, SOURCE_SETTINGS};
+use sftpuploader_core::config::edit::{EditError, SettingView, SettingsEditor};
+use sftpuploader_core::config::settings::{Kind, SETTINGS, SOURCE_SETTINGS, SettingKey};
 use sftpuploader_core::config::{Config, Layer, Severity};
-use sftpuploader_core::profile::{Profile, ProfileScope, ProfileStore};
+use sftpuploader_core::profile::{Profile, ProfileError, ProfileScope, ProfileStore};
 use sftpuploader_engine::logging::{LogSetup, Surface};
 use sftpuploader_engine::secrets::{Secret, SecretState};
 use toml::Value;
@@ -315,7 +313,7 @@ impl SettingsPage {
                     .iter()
                     .filter(|s| section.prefixes().iter().any(|p| s.key.starts_with(p)))
                     .map(|s| {
-                        if is_list_kind(s.kind, s.key) {
+                        if SettingKey::parse(s.key).is_list() {
                             Row::List(s.key.to_owned())
                         } else {
                             Row::Setting(s.key.to_owned())
@@ -664,7 +662,7 @@ impl SettingsPage {
         }
         let edits = std::mem::take(&mut self.profile_edits);
         for ((scope, name), profile) in edits {
-            match self.profiles.save(&profile, scope) {
+            match self.store().save(&profile, scope) {
                 Ok(saved) => {
                     written.push(format!("profile {name} v{}", saved.profile.profile_version))
                 }
@@ -707,12 +705,18 @@ impl SettingsPage {
 
     // ---- profiles -------------------------------------------------------
 
+    /// The profile folders; the machine one is writable only with the
+    /// Machine Config.
+    fn store(&self) -> ProfileStore {
+        let writable = self
+            .editor
+            .as_ref()
+            .is_ok_and(SettingsEditor::machine_writable);
+        self.profiles.clone().with_machine_writable(writable)
+    }
+
     fn profile_editable(&self, scope: ProfileScope) -> bool {
-        scope == ProfileScope::User
-            || self
-                .editor
-                .as_ref()
-                .is_ok_and(SettingsEditor::machine_writable)
+        self.store().writable(scope)
     }
 
     /// The profile as edited (pending edits first), read from its file.
@@ -754,71 +758,40 @@ impl SettingsPage {
     }
 
     fn duplicate_profile(&mut self, scope: ProfileScope, name: &str, new_name: &str) -> bool {
-        let Some(mut profile) = self.profile(scope, name) else {
+        let Some(profile) = self.profile(scope, name) else {
             self.say(Tone::Error, format!("profile {name} cannot be read"));
             return true;
         };
-        profile.name = new_name.trim().to_owned();
-        profile.profile_version = 1;
-        let text = toml::to_string(&profile).unwrap_or_default();
-        match self
-            .profiles
-            .import(text.as_bytes(), ProfileScope::User, false)
-        {
-            Ok(saved) => {
-                self.say(
-                    Tone::Info,
-                    format!("duplicated into your profile {}", saved.profile.name),
-                );
-                true
-            }
-            Err(e) => {
-                self.say(Tone::Error, e.to_string());
-                false
-            }
-        }
+        let done = self.store().duplicate(&profile, new_name);
+        self.report(
+            done.map(|saved| format!("duplicated into your profile {}", saved.profile.name)),
+        )
     }
 
     fn import_profile(&mut self, path: &str) -> bool {
-        let path = Path::new(path.trim());
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.say(Tone::Error, format!("cannot read {}: {e}", path.display()));
-                return false;
-            }
-        };
-        match self.profiles.import(&bytes, ProfileScope::User, false) {
-            Ok(saved) => {
-                self.say(
-                    Tone::Info,
-                    format!("imported profile {} into your folder", saved.profile.name),
-                );
+        let done = self
+            .store()
+            .import_file(Path::new(path.trim()), ProfileScope::User, false);
+        self.report(
+            done.map(|saved| format!("imported profile {} into your folder", saved.profile.name)),
+        )
+    }
+
+    fn export_profile(&mut self, scope: ProfileScope, name: &str, path: &str) -> bool {
+        let to = PathBuf::from(path.trim());
+        let done = self.store().export(scope, name, &to);
+        self.report(done.map(|()| format!("exported {name} to {}", to.display())))
+    }
+
+    /// Says how a profile action went; false keeps the prompt open.
+    fn report(&mut self, done: Result<String, ProfileError>) -> bool {
+        match done {
+            Ok(text) => {
+                self.say(Tone::Info, text);
                 true
             }
             Err(e) => {
                 self.say(Tone::Error, e.to_string());
-                false
-            }
-        }
-    }
-
-    fn export_profile(&mut self, scope: ProfileScope, name: &str, path: &str) -> bool {
-        let Some(from) = self
-            .profiles
-            .dir(scope)
-            .map(|d| d.join(format!("{name}.toml")))
-        else {
-            return true;
-        };
-        let to = PathBuf::from(path.trim());
-        match std::fs::copy(&from, &to) {
-            Ok(_) => {
-                self.say(Tone::Info, format!("exported {name} to {}", to.display()));
-                true
-            }
-            Err(e) => {
-                self.say(Tone::Error, format!("cannot write {}: {e}", to.display()));
                 false
             }
         }
@@ -830,12 +803,9 @@ impl SettingsPage {
         name: &str,
         ctx: &Context,
     ) -> Result<String, String> {
-        if !self.profile_editable(scope) {
-            return Err("a read-only machine profile cannot be deleted".into());
-        }
         let default = Config::default();
         let config = ctx.runner.config().unwrap_or(&default);
-        self.profiles
+        self.store()
             .delete(name, scope, config)
             .map(|()| {
                 self.profile_edits.remove(&(scope, name.to_owned()));
@@ -1216,17 +1186,15 @@ impl SettingsPage {
             return Some(answer.clone());
         }
         let editor = self.editor.as_ref().ok()?;
-        let (key, pattern, capture) = match target {
+        let (key, pattern) = match target {
             Target::Setting(key) => {
-                let kind = setting_kind(key)?;
-                let Kind::Pattern { .. } = kind else {
+                let Some(Kind::Pattern { .. }) = SettingKey::parse(key).kind() else {
                     return None;
                 };
-                (key.as_str(), text.to_owned(), required_capture(kind))
+                (key.as_str(), text.to_owned())
             }
             Target::AddItem(key) | Target::Item(key, _) => {
-                let kind = setting_kind(key)?;
-                let pattern = match kind {
+                let pattern = match SettingKey::parse(key).kind()? {
                     Kind::PatternList => text.to_owned(),
                     Kind::TableList(_) => {
                         let value = parse_inline(text).ok()?;
@@ -1234,41 +1202,47 @@ impl SettingsPage {
                     }
                     _ => return None,
                 };
-                (key.as_str(), pattern, None)
+                // Items need no capture: check them as plain patterns.
+                let source = SettingKey::parse(key)
+                    .source
+                    .map(|s| format!("source[{s}]"));
+                return self.counted(editor, source.as_deref(), &pattern);
             }
             Target::ProfileField(_, _, ProfileField::GroupPattern) => {
-                return Some(dialect_only(text, Some("group")));
+                ("source[].group_pattern", text.to_owned())
             }
             Target::ProfileField(_, _, ProfileField::RunPattern) => {
-                return Some(dialect_only(text, Some("run")));
+                ("source[].run_pattern", text.to_owned())
             }
             _ => return None,
         };
+        self.counted(editor, Some(key), &pattern)
+    }
+
+    /// [`SettingsEditor::check_pattern`] as the line under the field.
+    fn counted(
+        &self,
+        editor: &SettingsEditor,
+        key: Option<&str>,
+        pattern: &str,
+    ) -> Option<Result<String, String>> {
         if pattern.is_empty() {
             return None;
         }
-        let dir = key
-            .strip_prefix("source[")
-            .and_then(|rest| rest.split_once(']'))
-            .and_then(|(name, _)| editor.entry(&format!("source[{name}].directory")).ok())
-            .and_then(|e| e.value)
-            .and_then(|v| v.as_str().map(PathBuf::from));
-        Some(match dir {
-            Some(dir) => match test_pattern(&dir, &pattern, capture) {
-                Ok(counts) => {
-                    let mut text =
-                        format!("ok: matches {} of {} files", counts.matched, counts.files);
-                    if let (Some(name), Some(n)) = (capture, counts.captures) {
-                        text.push_str(&format!(", {n} {name}(s)"));
-                    }
-                    if counts.truncated {
-                        text.push_str(" (first files only)");
-                    }
-                    Ok(text)
+        let capture = key.and_then(|k| SettingKey::parse(k).required_capture());
+        Some(match editor.check_pattern(key, pattern) {
+            Ok(Some(counts)) => {
+                let mut text = format!("ok: matches {} of {} files", counts.matched, counts.files);
+                if let (Some(name), Some(n)) = (capture, counts.captures) {
+                    text.push_str(&format!(", {n} {name}(s)"));
                 }
-                Err(e) => Err(e.message),
-            },
-            None => dialect_only(&pattern, capture),
+                if counts.truncated {
+                    text.push_str(" (first files only)");
+                }
+                Ok(text)
+            }
+            Ok(None) => Ok("ok (no folder to count matches in)".into()),
+            Err(e) => Err(e.message),
         })
     }
 
@@ -1451,7 +1425,7 @@ impl SettingsPage {
                     .runner
                     .config()
                     .and_then(|c| {
-                        let name = key.strip_prefix("source[")?.split_once(']')?.0;
+                        let name = SettingKey::parse(key).source?;
                         c.source.iter().find(|s| s.name == name)
                     })
                     .map(|s| s.packaging_policy)
@@ -1484,7 +1458,7 @@ fn source_rows(name: &str) -> Vec<Row> {
         .filter(|s| s.key != "name")
         .map(|s| {
             let key = format!("source[{name}].{}", s.key);
-            if is_list_kind(s.kind, s.key) {
+            if SettingKey::parse(&key).is_list() {
                 Row::List(key)
             } else {
                 Row::Setting(key)
@@ -1493,43 +1467,19 @@ fn source_rows(name: &str) -> Vec<Row> {
         .collect()
 }
 
-/// The concatenated lists, edited item by item.
-fn is_list_kind(kind: Kind, key: &str) -> bool {
-    matches!(
-        kind,
-        Kind::StringList | Kind::PatternList | Kind::TableList(_)
-    ) && matches!(
-        key,
-        "ignore.files" | "ignore.patterns" | "archive.rules" | "rules"
-    )
-}
-
 fn setting_kind(key: &str) -> Option<Kind> {
-    match key
-        .strip_prefix("source[")
-        .and_then(|rest| rest.split_once("]."))
-    {
-        Some((_, rel)) => settings::source_setting(rel).map(|s| s.kind),
-        None => settings::setting(key).map(|s| s.kind),
-    }
+    SettingKey::parse(key).kind()
 }
 
 fn is_own_source_key(editor: &SettingsEditor, key: &str) -> bool {
-    key.strip_prefix("source[")
-        .and_then(|rest| rest.split_once(']'))
-        .is_some_and(|(name, _)| editor.sources().iter().any(|s| s.name == name && s.own))
+    SettingKey::parse(key)
+        .source
+        .is_some_and(|name| editor.sources().iter().any(|s| s.name == name && s.own))
 }
 
-/// The key without its section (`sftp.port` -> `port`), Source keys
-/// without `source[name].`.
+/// Source keys without `source[name].`.
 fn short_key(key: &str) -> String {
-    if let Some((_, rel)) = key
-        .strip_prefix("source[")
-        .and_then(|rest| rest.split_once("]."))
-    {
-        return rel.to_owned();
-    }
-    key.to_owned()
+    SettingKey::parse(key).rel.to_owned()
 }
 
 fn value_text(value: &Value) -> String {
@@ -1565,20 +1515,6 @@ fn parse_inline(text: &str) -> Result<Value, String> {
         .parse::<toml::Table>()
         .map_err(|e| format!("not a TOML table: {}", e.message()))
         .and_then(|mut t| t.remove("v").ok_or_else(|| "empty".to_owned()))
-}
-
-fn dialect_only(pattern: &str, capture: Option<&str>) -> Result<String, String> {
-    if pattern.is_empty() {
-        return Ok(String::new());
-    }
-    match test_pattern(
-        Path::new("/nonexistent-folder-for-dialect-check"),
-        pattern,
-        capture,
-    ) {
-        Ok(_) => Ok("ok (no folder to count matches in)".into()),
-        Err(e) => Err(e.message),
-    }
 }
 
 fn setting_note(entry: &SettingView) -> Option<(Tone, String)> {

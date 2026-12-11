@@ -103,6 +103,89 @@ pub fn source_setting(key: &str) -> Option<&'static Setting> {
     SOURCE_SETTINGS.iter().find(|s| s.key == key)
 }
 
+/// Global keys whose lists concatenate across Machine Config and User Overrides.
+pub(crate) const CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "archive.rules"];
+/// Source keys whose lists concatenate.
+pub(crate) const SOURCE_CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "rules"];
+
+/// A key path as the settings editor and the UIs write it: a global key
+/// (`sftp.port`) or a Source key (`source[alpha].directory`). `source[]`
+/// (no name) stands for a Source setting of no particular Source, such as a
+/// profile's `group_pattern`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingKey<'a> {
+    /// The Source name of a Source key.
+    pub source: Option<&'a str>,
+    /// The key relative to its table (the Source entry for Source keys);
+    /// empty for `source[alpha]` itself.
+    pub rel: &'a str,
+}
+
+impl<'a> SettingKey<'a> {
+    pub fn parse(key: &'a str) -> Self {
+        let source = key.strip_prefix("source[").and_then(|rest| {
+            let close = rest.find(']')?;
+            let after = &rest[close + 1..];
+            let rel = if after.is_empty() {
+                ""
+            } else {
+                after.strip_prefix('.')?
+            };
+            Some((&rest[..close], rel))
+        });
+        match source {
+            Some((name, rel)) => SettingKey {
+                source: Some(name),
+                rel,
+            },
+            None => SettingKey {
+                source: None,
+                rel: key,
+            },
+        }
+    }
+
+    /// The row of the settings table, if the key names one.
+    pub fn setting(&self) -> Option<&'static Setting> {
+        match self.source {
+            Some(_) => source_setting(self.rel),
+            None => setting(self.rel),
+        }
+    }
+
+    pub fn kind(&self) -> Option<Kind> {
+        self.setting().map(|s| s.kind)
+    }
+
+    /// Whether the value is a list that concatenates across the layers
+    /// (edited item by item).
+    pub fn is_list(&self) -> bool {
+        match self.source {
+            Some(_) => SOURCE_CONCAT.contains(&self.rel),
+            None => CONCAT.contains(&self.rel),
+        }
+    }
+
+    /// The named capture a pattern setting must have (`group_pattern` needs
+    /// `group`).
+    pub fn required_capture(&self) -> Option<&'static str> {
+        match self.kind()? {
+            Kind::Pattern { capture } => capture,
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SettingKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.source, self.rel) {
+            (Some(name), "") => write!(f, "source[{name}]"),
+            (Some(name), rel) => write!(f, "source[{name}].{rel}"),
+            (None, rel) => f.write_str(rel),
+        }
+    }
+}
+
 const U16: i64 = u16::MAX as i64;
 const U32: i64 = u32::MAX as i64;
 const U64: i64 = i64::MAX;

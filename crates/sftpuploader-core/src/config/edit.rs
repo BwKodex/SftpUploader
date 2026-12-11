@@ -32,10 +32,8 @@ use serde::Serialize;
 use toml::Value;
 use toml_edit::{DocumentMut, Item, TableLike};
 
-use super::layers::{
-    CONCAT, DocumentTexts, SOURCE_CONCAT, get_path, load_with, parse_override, split_source_key,
-};
-use super::settings::{self, Kind, Setting};
+use super::layers::{DocumentTexts, get_path, load_with, parse_override};
+use super::settings::{self, Setting, SettingKey};
 use super::validate::{check_value, compile};
 use super::{Config, ConfigInputs, Layer, LoadedConfig, Origin, Problem, SCHEMA_VERSION, Severity};
 
@@ -332,6 +330,35 @@ impl SettingsEditor {
         self.machine_writable
     }
 
+    /// The live check of `pattern` for the setting `key` (a rule, ignore
+    /// or group/run pattern; None for a plain pattern): the dialect, the
+    /// named capture the setting requires, and [`test_pattern`]'s counts in
+    /// the folder of the key's Source as edited. Ok(None) when there is no
+    /// folder to count in (no Source, or not a directory Source). Blocking:
+    /// walks the folder.
+    pub fn check_pattern(
+        &self,
+        key: Option<&str>,
+        pattern: &str,
+    ) -> Result<Option<PatternCounts>, PatternError> {
+        let key = key.map(SettingKey::parse);
+        let capture = key.and_then(|k| k.required_capture());
+        let folder = key
+            .and_then(|k| k.source)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| self.loaded.value(&format!("source[{name}].directory")))
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        match folder {
+            Some(folder) => test_pattern(&folder, pattern, capture).map(Some),
+            None => {
+                // An empty walk: the dialect and capture checks only.
+                let nowhere = Path::new("");
+                test_pattern(nowhere, pattern, capture).map(|_| None)
+            }
+        }
+    }
+
     pub fn machine_path(&self) -> Option<&Path> {
         self.machine.path.as_deref()
     }
@@ -372,8 +399,11 @@ impl SettingsEditor {
         let unknown = || EditError::UnknownSetting {
             key: key.to_owned(),
         };
-        match split_source_key(key) {
-            Some((name, rel)) => {
+        match SettingKey::parse(key) {
+            SettingKey {
+                source: Some(name),
+                rel,
+            } => {
                 if !self.loaded.source_names().iter().any(|n| n == name) {
                     return Err(EditError::UnknownSource {
                         name: name.to_owned(),
@@ -386,7 +416,7 @@ impl SettingsEditor {
                     rel,
                 })
             }
-            None => Ok(Key {
+            SettingKey { source: None, .. } => Ok(Key {
                 setting: settings::setting(key).ok_or_else(unknown)?,
                 source: None,
                 rel: key,
@@ -395,10 +425,11 @@ impl SettingsEditor {
     }
 
     fn is_list(key: &Key) -> bool {
-        match key.source {
-            Some(_) => SOURCE_CONCAT.contains(&key.rel),
-            None => CONCAT.contains(&key.rel),
+        SettingKey {
+            source: key.source,
+            rel: key.rel,
         }
+        .is_list()
     }
 
     /// The value a layer's table holds for `key`.
@@ -1138,7 +1169,7 @@ fn to_edit_value(value: &Value) -> toml_edit::Value {
 }
 
 /// What [`test_pattern`] found: counts only, never file names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatternCounts {
     /// Files looked at.
@@ -1224,13 +1255,4 @@ pub fn test_pattern(
         counts.captures = Some(seen.len() as u64);
     }
     Ok(counts)
-}
-
-/// The required capture of a pattern setting (`group_pattern` needs
-/// `group`), for [`test_pattern`].
-pub fn required_capture(kind: Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Pattern { capture } => capture,
-        _ => None,
-    }
 }

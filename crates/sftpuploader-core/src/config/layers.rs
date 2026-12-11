@@ -16,7 +16,8 @@ use toml::{Table, Value};
 use super::Config;
 use super::paths;
 use super::settings::{
-    ENV_PREFIX, Kind, SETTINGS, SOURCE_SETTINGS, Setting, env_name, env_source_name, source_setting,
+    CONCAT, ENV_PREFIX, Kind, SETTINGS, SOURCE_CONCAT, SOURCE_SETTINGS, Setting, SettingKey,
+    env_name, env_source_name, source_setting,
 };
 use super::validate::{
     Problem, Severity, check_document, check_merged, check_value, closest, source_path,
@@ -221,8 +222,11 @@ impl LoadedConfig {
     /// global key path or a Source key path (`source[alpha].directory`).
     /// Works even when the configuration has errors.
     pub fn value(&self, key: &str) -> Option<&Value> {
-        match split_source_key(key) {
-            Some((name, rest)) => {
+        match SettingKey::parse(key) {
+            SettingKey {
+                source: Some(name),
+                rel: rest,
+            } if !rest.is_empty() => {
                 let entry = self
                     .merged
                     .get("source")?
@@ -232,7 +236,7 @@ impl LoadedConfig {
                     .find(|t| t.get("name").and_then(Value::as_str) == Some(name))?;
                 get_path(entry, rest)
             }
-            None => get_path(&self.merged, key),
+            _ => get_path(&self.merged, key),
         }
     }
 
@@ -246,13 +250,6 @@ impl LoadedConfig {
             _ => Vec::new(),
         }
     }
-}
-
-/// Splits `source[alpha].directory` into `("alpha", "directory")`.
-pub(crate) fn split_source_key(key: &str) -> Option<(&str, &str)> {
-    let rest = key.strip_prefix("source[")?;
-    let close = rest.find("].")?;
-    Some((&rest[..close], &rest[close + 2..]))
 }
 
 /// File contents to use instead of reading the files: the settings editor
@@ -400,11 +397,6 @@ fn read_document(path: &Path, given: Option<&str>, problems: &mut Vec<Problem>) 
 fn line_of(text: &str, offset: usize) -> usize {
     text[..offset.min(text.len())].matches('\n').count() + 1
 }
-
-/// Global keys whose lists concatenate across Machine Config and User Overrides.
-pub(crate) const CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "archive.rules"];
-/// Source keys whose lists concatenate.
-pub(crate) const SOURCE_CONCAT: &[&str] = &["ignore.files", "ignore.patterns", "rules"];
 
 /// The merged document so far, holding known keys only.
 #[derive(Default)]

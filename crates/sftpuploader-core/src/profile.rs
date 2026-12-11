@@ -218,6 +218,10 @@ pub enum ProfileError {
     NoFolder {
         scope: ProfileScope,
     },
+    /// A write to the machine folder while the Machine Config is read-only.
+    ReadOnly {
+        name: String,
+    },
     Io {
         path: PathBuf,
         error: io::Error,
@@ -251,6 +255,11 @@ impl fmt::Display for ProfileError {
             ProfileError::NoFolder { scope } => {
                 write!(f, "the {scope:?} profile folder is unknown")
             }
+            ProfileError::ReadOnly { name } => write!(
+                f,
+                "packaging profile {name:?} is a read-only machine profile; duplicate it \
+                 into your own folder to change it"
+            ),
             ProfileError::Io { path, error } => write!(f, "{}: {error}", path.display()),
         }
     }
@@ -263,12 +272,40 @@ impl std::error::Error for ProfileError {}
 pub struct ProfileStore {
     machine: Option<PathBuf>,
     user: Option<PathBuf>,
+    machine_read_only: bool,
 }
 
 impl ProfileStore {
-    /// `machine` and `user` are the profile folders themselves.
+    /// `machine` and `user` are the profile folders themselves. Both are
+    /// writable until [`Self::with_machine_writable`] says otherwise.
     pub fn new(machine: Option<PathBuf>, user: Option<PathBuf>) -> Self {
-        Self { machine, user }
+        Self {
+            machine,
+            user,
+            machine_read_only: false,
+        }
+    }
+
+    /// Whether the machine folder may be written (it may when the Machine
+    /// Config is writable). Writes to a read-only one fail with
+    /// [`ProfileError::ReadOnly`].
+    #[must_use]
+    pub fn with_machine_writable(mut self, writable: bool) -> Self {
+        self.machine_read_only = !writable;
+        self
+    }
+
+    /// Whether profiles of `scope` may be written, saved or deleted.
+    pub fn writable(&self, scope: ProfileScope) -> bool {
+        scope == ProfileScope::User || !self.machine_read_only
+    }
+
+    fn check_writable(&self, scope: ProfileScope, name: &str) -> Result<(), ProfileError> {
+        if self.writable(scope) {
+            Ok(())
+        } else {
+            Err(ProfileError::ReadOnly { name: name.into() })
+        }
     }
 
     /// `profiles/` beside the Machine Config and beside the User Overrides.
@@ -389,6 +426,7 @@ impl ProfileStore {
         replace: bool,
     ) -> Result<LoadedProfile, ProfileError> {
         let profile = Profile::parse(bytes)?;
+        self.check_writable(scope, &profile.name)?;
         let path = self
             .file(scope, &profile.name)
             .ok_or(ProfileError::NoFolder { scope })?;
@@ -413,6 +451,7 @@ impl ProfileStore {
         profile: &Profile,
         scope: ProfileScope,
     ) -> Result<LoadedProfile, ProfileError> {
+        self.check_writable(scope, &profile.name)?;
         let current = match self.load(&profile.name) {
             Ok(loaded) => loaded.profile.profile_version,
             Err(ProfileError::NotFound { .. } | ProfileError::Invalid { .. }) => 0,
@@ -428,6 +467,52 @@ impl ProfileStore {
         self.import(text.as_bytes(), scope, true)
     }
 
+    /// Copies `profile` into the user's own folder as `new_name` at version
+    /// 1 (how a read-only machine profile is edited). Never replaces a
+    /// profile the user already has.
+    pub fn duplicate(
+        &self,
+        profile: &Profile,
+        new_name: &str,
+    ) -> Result<LoadedProfile, ProfileError> {
+        let mut copy = profile.clone();
+        new_name.trim().clone_into(&mut copy.name);
+        copy.profile_version = 1;
+        let text = toml::to_string(&copy).map_err(|e| ProfileError::Invalid {
+            name: Some(copy.name.clone()),
+            problems: vec![e.to_string()],
+        })?;
+        self.import(text.as_bytes(), ProfileScope::User, false)
+    }
+
+    /// [`Self::import`] of the file at `path`.
+    pub fn import_file(
+        &self,
+        path: &Path,
+        scope: ProfileScope,
+        replace: bool,
+    ) -> Result<LoadedProfile, ProfileError> {
+        let bytes = std::fs::read(path).map_err(|error| ProfileError::Io {
+            path: path.into(),
+            error,
+        })?;
+        self.import(&bytes, scope, replace)
+    }
+
+    /// Writes the bytes of the profile file of `scope` unchanged to `to`.
+    pub fn export(&self, scope: ProfileScope, name: &str, to: &Path) -> Result<(), ProfileError> {
+        let from = self
+            .file(scope, name)
+            .filter(|p| valid_name(name) && p.is_file())
+            .ok_or_else(|| ProfileError::NotFound { name: name.into() })?;
+        std::fs::copy(&from, to)
+            .map(|_| ())
+            .map_err(|error| ProfileError::Io {
+                path: to.into(),
+                error,
+            })
+    }
+
     /// Deletes the profile file of `scope`. Refused while a Source of
     /// `config` names the profile, unless another folder holds a profile of
     /// the same name for those Sources to fall back to.
@@ -437,6 +522,7 @@ impl ProfileStore {
         scope: ProfileScope,
         config: &Config,
     ) -> Result<(), ProfileError> {
+        self.check_writable(scope, name)?;
         let path = self
             .file(scope, name)
             .filter(|p| valid_name(name) && p.exists())

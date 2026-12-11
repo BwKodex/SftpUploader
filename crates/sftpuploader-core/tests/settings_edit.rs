@@ -421,6 +421,75 @@ fn pattern_test_reports_counts_only() {
 }
 
 #[test]
+fn a_setting_key_names_its_source_and_setting() {
+    use sftpuploader_core::config::settings::{Kind, SettingKey};
+    let key = SettingKey::parse("source[alpha].ignore.patterns");
+    assert_eq!((key.source, key.rel), (Some("alpha"), "ignore.patterns"));
+    assert_eq!(key.kind(), Some(Kind::PatternList));
+    assert!(key.is_list());
+    assert_eq!(key.to_string(), "source[alpha].ignore.patterns");
+
+    let key = SettingKey::parse("archive.rules");
+    assert_eq!((key.source, key.rel), (None, "archive.rules"));
+    assert!(key.is_list());
+    assert!(!SettingKey::parse("sftp.port").is_list());
+    assert!(!SettingKey::parse("source[alpha].directory").is_list());
+    // Rules are a list of Sources only under that name.
+    assert!(SettingKey::parse("source[alpha].rules").is_list());
+    assert!(SettingKey::parse("rules").setting().is_none());
+
+    assert_eq!(
+        SettingKey::parse("source[].group_pattern").required_capture(),
+        Some("group")
+    );
+    assert_eq!(SettingKey::parse("source[beta]").source, Some("beta"));
+    assert!(SettingKey::parse("bogus").setting().is_none());
+}
+
+#[test]
+fn the_pattern_check_counts_in_the_folder_of_the_source_as_edited() {
+    let folder = tempfile::tempdir().unwrap();
+    for f in ["a/x.raw", "b/y.raw", "b/notes.txt"] {
+        let p = folder.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+    let s = setup(MACHINE, None);
+    let mut editor = s.editor();
+    editor
+        .set(
+            "source[alpha].directory",
+            string(folder.path().to_str().unwrap()),
+        )
+        .unwrap();
+
+    let counts = editor
+        .check_pattern(
+            Some("source[alpha].group_pattern"),
+            "^(?<group>[ab])/.*\\.raw$",
+        )
+        .unwrap()
+        .expect("a folder to count in");
+    assert_eq!(
+        (counts.files, counts.matched, counts.captures),
+        (3, 2, Some(2))
+    );
+
+    // The required capture comes from the setting.
+    let err = editor
+        .check_pattern(Some("source[alpha].run_pattern"), "^[ab]/")
+        .unwrap_err();
+    assert!(err.message.contains("run"), "{}", err.message);
+
+    // No Source (a profile field): the dialect only.
+    assert_eq!(
+        editor.check_pattern(Some("source[].group_pattern"), "^(?<group>a)"),
+        Ok(None)
+    );
+    assert!(editor.check_pattern(None, "^(?=a)").is_err());
+}
+
+#[test]
 fn a_per_user_choice_goes_to_the_user_overrides_even_with_a_writable_machine_config() {
     let s = setup(MACHINE, None);
     let mut editor = s.editor();

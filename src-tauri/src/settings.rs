@@ -12,10 +12,10 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use sftpuploader_core::config::edit::{
-    EditError, SaveError, SettingsEditor, required_capture, test_pattern,
+use sftpuploader_core::config::edit::{EditError, PatternError, SaveError, SettingsEditor};
+use sftpuploader_core::config::settings::{
+    Kind, SETTINGS, SOURCE_SETTINGS, SettingKey, source_setting,
 };
-use sftpuploader_core::config::settings::{Kind, SETTINGS, SOURCE_SETTINGS, source_setting};
 use sftpuploader_core::config::{
     Config, ConfigInputs, Layer, LogLevel, Problem, Rule, Severity, SourceType,
 };
@@ -414,12 +414,7 @@ fn edit_problems(key: &str, e: EditError) -> Vec<Problem> {
 
 /// The key of a list setting, for [`SettingView::items`].
 fn is_list(key: &str) -> bool {
-    const LISTS: &[&str] = &["ignore.files", "ignore.patterns", "archive.rules"];
-    const SOURCE_LISTS: &[&str] = &["ignore.files", "ignore.patterns", "rules"];
-    match key.strip_prefix("source[").and_then(|r| r.split_once("].")) {
-        Some((_, rel)) => SOURCE_LISTS.contains(&rel),
-        None => LISTS.contains(&key),
-    }
+    SettingKey::parse(key).is_list()
 }
 
 impl Settings {
@@ -710,7 +705,8 @@ impl Settings {
                 profiles_saved: Vec::new(),
             });
         }
-        let store = ProfileStore::for_inputs(&self.inputs);
+        let store =
+            ProfileStore::for_inputs(&self.inputs).with_machine_writable(editor.machine_writable());
         let mut profiles_saved = Vec::new();
         for (profile, scope) in &profiles {
             let saved = store.save(profile, *scope).map_err(profile_error)?;
@@ -772,43 +768,38 @@ impl Settings {
     // ---- pattern check ----------------------------------------------
 
     /// Checks `pattern` for the setting `key` (its required named capture,
-    /// for group and run patterns) and counts the files of Source `source`
-    /// it matches. Blocking: walks the folder.
+    /// for group and run patterns) and counts the files of its Source (of
+    /// Source `source` when `key` is None) it matches, as saved. Blocking:
+    /// walks the folder.
     pub fn test_pattern(
         &self,
         source: Option<&str>,
         key: Option<&str>,
         pattern: &str,
     ) -> PatternCheck {
-        let capture = key
-            .and_then(|k| {
-                let rel = k.rsplit_once('.').map_or(k, |(_, r)| r);
-                source_setting(rel).or_else(|| sftpuploader_core::config::settings::setting(k))
-            })
-            .and_then(|s| required_capture(s.kind));
-        let loaded = sftpuploader_core::config::load(&self.inputs);
-        let directory = source.and_then(|name| {
-            loaded
-                .config()?
-                .source
-                .iter()
-                .find(|s| s.name == name && s.source_type == SourceType::Directory)?
-                .directory
-                .clone()
-        });
-        // A Source without a local folder: dialect check only.
-        let dir = directory.unwrap_or_default();
-        let count = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-        match test_pattern(&dir, pattern, capture) {
-            Ok(counts) => PatternCheck {
-                ok: true,
-                error: None,
+        let key = key
+            .map(str::to_owned)
+            .or_else(|| source.map(|name| format!("source[{name}]")));
+        let checked = SettingsEditor::open(&self.inputs)
+            .map_err(|e| PatternError {
+                message: format!("{}: {}", e.path.display(), e.message),
                 suggestion: None,
-                files: count(counts.files),
-                matched: count(counts.matched),
-                captures: counts.captures.map(count),
-                truncated: counts.truncated,
-            },
+            })
+            .and_then(|editor| editor.check_pattern(key.as_deref(), pattern));
+        let count = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        match checked {
+            Ok(counts) => {
+                let counts = counts.unwrap_or_default();
+                PatternCheck {
+                    ok: true,
+                    error: None,
+                    suggestion: None,
+                    files: count(counts.files),
+                    matched: count(counts.matched),
+                    captures: counts.captures.map(count),
+                    truncated: counts.truncated,
+                }
+            }
             Err(e) => PatternCheck {
                 ok: false,
                 error: Some(e.message),
@@ -823,8 +814,11 @@ impl Settings {
 
     // ---- profiles ---------------------------------------------------
 
+    /// The profile folders; the machine one is writable only with the
+    /// Machine Config.
     fn store(&self) -> ProfileStore {
-        ProfileStore::for_inputs(&self.inputs)
+        let writable = sftpuploader_core::config::load(&self.inputs).machine_config_writable();
+        ProfileStore::for_inputs(&self.inputs).with_machine_writable(writable)
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ProfileView>, AppError> {
@@ -883,30 +877,20 @@ impl Settings {
     /// read-only machine profile is edited).
     pub fn duplicate_profile(&self, name: &str, new_name: &str) -> Result<(), AppError> {
         let store = self.store();
-        if list_has(&store, ProfileScope::User, new_name) {
-            return Err(err(
-                AppErrorCode::ConfigError,
-                format!("you already have a profile named {new_name:?}"),
-            ));
-        }
-        let mut profile = store.load(name).map_err(profile_error)?.profile;
-        profile.name = new_name.to_owned();
-        profile.profile_version = 0;
+        let profile = store.load(name).map_err(profile_error)?.profile;
         store
-            .save(&profile, ProfileScope::User)
-            .map_err(profile_error)?;
-        Ok(())
+            .duplicate(&profile, new_name)
+            .map(|_| ())
+            .map_err(profile_error)
     }
 
     /// Imports a profile file into the user's own folder after validating
     /// it (schema and pattern dialect).
     pub fn import_profile(&self, path: &Path, replace: bool) -> Result<String, AppError> {
-        let bytes = std::fs::read(path).map_err(|e| io(format!("{}: {e}", path.display())))?;
-        let loaded = self
-            .store()
-            .import(&bytes, ProfileScope::User, replace)
-            .map_err(profile_error)?;
-        Ok(loaded.profile.name)
+        self.store()
+            .import_file(path, ProfileScope::User, replace)
+            .map(|loaded| loaded.profile.name)
+            .map_err(profile_error)
     }
 
     /// Writes the profile file's bytes unchanged to `path`.
@@ -916,27 +900,15 @@ impl Settings {
         folder: ProfileFolder,
         path: &Path,
     ) -> Result<(), AppError> {
-        let store = self.store();
-        let from = store
-            .dir(folder.into())
-            .map(|d| d.join(format!("{name}.toml")))
-            .filter(|p| p.is_file())
-            .ok_or_else(|| err(AppErrorCode::NotFound, format!("no profile {name:?}")))?;
-        std::fs::copy(&from, path)
-            .map(|_| ())
-            .map_err(|e| io(format!("{}: {e}", path.display())))
+        self.store()
+            .export(folder.into(), name, path)
+            .map_err(profile_error)
     }
 
     /// Deletes a profile file. Machine profiles only when Machine Config is
     /// writable; never while a Source uses it.
     pub fn delete_profile(&self, name: &str, folder: ProfileFolder) -> Result<(), AppError> {
         let loaded = sftpuploader_core::config::load(&self.inputs);
-        if folder == ProfileFolder::Machine && !loaded.machine_config_writable() {
-            return Err(err(
-                AppErrorCode::ConfigError,
-                "machine profiles are read-only for this account",
-            ));
-        }
         let config = loaded.config().cloned().unwrap_or_default();
         self.store()
             .delete(name, folder.into(), &config)
