@@ -1,14 +1,19 @@
 //! The Run itself: connect, scan, upload as-is, write the Manifest.
 //!
-//! Deliberately simple for now: one session, files one at a time, no Upload
-//! State (every file is uploaded), legacy Archives only (`archive.rules`),
-//! no verification. Later
-//! tickets add those behind the same `RunHandle` contract.
+//! Deliberately simple for now: one session, files one at a time, legacy
+//! Archives only (`archive.rules`), no verification. Later tickets add the
+//! rest behind the same `RunHandle` contract.
+//!
+//! With an Upload State ([`StateStore`]) a Run records itself in the Run
+//! History, prunes old history, skips files already delivered unchanged and
+//! records what it delivers. Without one every file is uploaded.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sftpuploader_core::archive::{LegacyRules, NameContext, Plan, PlanFile, PlannedArchive};
+use sftpuploader_core::archive::{
+    LegacyRules, NameContext, Plan as ArchivePlan, PlanFile, PlannedArchive,
+};
 use sftpuploader_core::config::{Config, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
     ManifestHeader, ManifestNode, Problem, RunKind, compare_paths, write_manifest,
@@ -27,6 +32,10 @@ use crate::run::{
     SourceSelection, Totals,
 };
 use crate::source::{Source, SourceFile};
+use crate::state::{
+    FileKey, FileState, RunFileRecord, RunRecord, RunStatus, StateError, StateStore, StoredKind,
+    archive_member_digest,
+};
 
 pub(crate) struct RunContext {
     pub run_id: RunId,
@@ -34,6 +43,7 @@ pub(crate) struct RunContext {
     pub events: mpsc::UnboundedSender<RunEvent>,
     pub progress: watch::Sender<ProgressSnapshot>,
     pub cancel: CancellationToken,
+    pub state: Option<StateStore>,
 }
 
 /// Why a Run stopped early.
@@ -52,7 +62,15 @@ struct Run {
     cancel: CancellationToken,
     totals: Totals,
     tool_file_failed: bool,
+    state: Option<StateStore>,
     rules: LegacyRules,
+}
+
+/// What the plan decided for one listed file.
+enum Plan {
+    /// Already delivered unchanged; its Manifest node comes from the state.
+    Skip(ManifestNode),
+    Upload,
 }
 
 pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) -> RunResult {
@@ -68,6 +86,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         cancel: ctx.cancel,
         totals: Totals::default(),
         tool_file_failed: false,
+        state: ctx.state,
         rules: LegacyRules::default(),
     };
     run.emit(RunEvent::Started {
@@ -75,6 +94,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         mode: request.mode,
         at: run.started_at,
     });
+    run.begin_history().await;
 
     let exit_code = match run.execute(&request.sources).await {
         Ok(()) if run.totals.failed > 0 || run.tool_file_failed => ExitCode::SomeFailed,
@@ -90,6 +110,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         started_at: run.started_at,
         finished_at: run.deps.clock.now(),
     };
+    run.end_history(&result).await;
     run.emit(RunEvent::Phase {
         source: None,
         phase: Phase::Finished,
@@ -119,6 +140,53 @@ impl Run {
             source: source.map(str::to_owned),
             phase,
         });
+    }
+
+    /// Prunes Run History past its retention, then records this Run.
+    async fn begin_history(&self) {
+        let Some(state) = &self.state else { return };
+        let cutoff = self.started_at - state.history_retention();
+        if let Err(e) = state.prune_history(cutoff).await {
+            self.warn(None, format!("cannot prune the Run History: {e}"));
+        }
+        let (mode, retry_of) = match self.mode {
+            RunMode::Upload => ("upload", None),
+            RunMode::DryRun => ("dryRun", None),
+            RunMode::Scan => ("scan", None),
+            RunMode::Retry { retry_of } => ("retry", Some(retry_of)),
+        };
+        state.record_run_started(&RunRecord {
+            run_id: self.run_id,
+            mode: mode.to_owned(),
+            retry_of,
+            started_by: account_name(),
+            machine: gethostname::gethostname().to_string_lossy().into_owned(),
+            started_at: self.started_at,
+            finished_at: None,
+            status: RunStatus::Running,
+            exit_code: None,
+            totals: Totals::default(),
+        });
+    }
+
+    /// Records how the Run ended and commits everything still queued.
+    async fn end_history(&self, result: &RunResult) {
+        let Some(state) = &self.state else { return };
+        state.record_run_finished(
+            result.run_id,
+            result.finished_at,
+            result.exit_code.code(),
+            result.totals,
+        );
+        self.flush_state().await;
+    }
+
+    async fn flush_state(&self) {
+        if let Some(state) = &self.state
+            && let Err(e) = state.flush().await
+        {
+            self.warn(None, format!("{e}; the next Run may upload files again"));
+        }
     }
 
     fn check_cancelled(&self) -> Result<(), Stop> {
@@ -223,20 +291,33 @@ impl Run {
             bytes,
         });
 
-        self.phase(Phase::Planning, Some(name));
-        let plan = self.plan(name, &files);
-        let mut items: Vec<Item> = plan
-            .as_is
+        let remote_dir = self.config.remote_path_of(config);
+        let packaging = self.archive_plan(name, &files);
+        let loose: Vec<SourceFile> = packaging.as_is.iter().map(|&i| files[i].clone()).collect();
+        let (plans, known) = self.plan(name, &remote_dir, source, &loose).await?;
+        let mut items: Vec<Item> = loose
             .iter()
-            .map(|&i| Item::File(&files[i]))
-            .chain(plan.archives.iter().map(Item::Archive))
+            .zip(plans)
+            .map(|(file, plan)| Item::File(file, plan))
+            .chain(packaging.archives.iter().map(Item::Archive))
             .collect();
         items.sort_by(|a, b| compare_paths(a.path(), b.path()));
         // Archive sizes are known only once built; members' sizes stand in.
-        self.meter.add_planned(items.len() as u64, bytes);
+        let (count, bytes) = items.iter().fold((0, 0), |(n, b), item| match item {
+            Item::File(_, Plan::Skip(_)) => (n, b),
+            Item::File(file, Plan::Upload) => (n + 1, b + file.size),
+            Item::Archive(archive) => (
+                n + 1,
+                b + archive
+                    .members
+                    .iter()
+                    .map(|m| files[m.index].size)
+                    .sum::<u64>(),
+            ),
+        });
+        self.meter.add_planned(count, bytes);
 
         self.phase(Phase::Uploading, Some(name));
-        let remote_dir = self.config.remote_path_of(config);
         let mut known_dirs = HashSet::new();
         let mut nodes = Vec::new();
         let mut failures = Vec::new();
@@ -244,22 +325,36 @@ impl Run {
         for item in items {
             self.check_cancelled()?;
             let path = item.path().to_owned();
-            let (staged, size) = match item {
-                Item::File(file) => (None, file.size),
+            let (built, size) = match &item {
+                Item::File(_, Plan::Skip(node)) => {
+                    self.skip(name, &path, node.clone(), &mut nodes);
+                    continue;
+                }
+                Item::File(file, Plan::Upload) => (None, file.size),
                 Item::Archive(archive) => {
-                    match self
+                    let built = match self
                         .build_archive(name, source, &files, archive, &mut staging)
                         .await?
                     {
-                        Ok(built) => {
-                            let size = built.size;
-                            (Some(built), size)
-                        }
+                        Ok(built) => built,
                         Err(reason) => {
                             self.fail_item(name, &path, reason, &item, &files, &mut failures);
                             continue;
                         }
+                    };
+                    let digest = member_digest(&built);
+                    if let Some(stored) = known.get(&archive.path)
+                        && stored.kind == StoredKind::Archive
+                        && stored.member_digest.as_deref() == Some(digest.as_str())
+                        && stored.sha256.eq_ignore_ascii_case(&built.sha256)
+                    {
+                        let mut node = archive_node(archive, built);
+                        node.direct_upload = stored.direct_upload;
+                        self.skip(name, &path, node, &mut nodes);
+                        continue;
                     }
+                    let size = built.size;
+                    (Some(built), size)
                 }
             };
             self.emit(RunEvent::FileOutcome {
@@ -275,7 +370,7 @@ impl Run {
             let started = tokio::time::Instant::now();
             let strategy = self.config.sftp.upload_strategy;
             let upload = async {
-                match (&item, staged) {
+                match (&item, built) {
                     (Item::Archive(archive), Some(built)) => {
                         upload_archive(
                             session,
@@ -288,18 +383,17 @@ impl Run {
                         )
                         .await
                     }
-                    (Item::File(file), _) => {
-                        upload_file(
-                            session,
-                            source,
-                            file,
-                            &remote_dir,
-                            strategy,
-                            &mut known_dirs,
-                            &acked,
-                        )
-                        .await
-                    }
+                    (Item::File(file, _), _) => upload_file(
+                        session,
+                        source,
+                        file,
+                        &remote_dir,
+                        strategy,
+                        &mut known_dirs,
+                        &acked,
+                    )
+                    .await
+                    .map(|node| (node, None)),
                     (Item::Archive(_), None) => unreachable!("an Archive is built first"),
                 }
             };
@@ -311,17 +405,48 @@ impl Run {
                 outcome = upload => outcome,
             };
             match outcome {
-                Ok(node) => {
+                Ok((node, digest)) => {
+                    let upload_time = started.elapsed();
                     self.meter.end(transfer, node.size);
                     self.totals.succeeded += 1;
                     self.emit(RunEvent::FileOutcome {
                         source: name.to_owned(),
-                        path,
+                        path: path.clone(),
                         outcome: FileOutcome::Succeeded,
                         reason: None,
                         bytes_sent: Some(node.size),
-                        upload_time: Some(started.elapsed()),
+                        upload_time: Some(upload_time),
                     });
+                    if let Some(state) = &self.state {
+                        let (kind, modified) = match &item {
+                            Item::File(file, _) => (StoredKind::File, Some(file.modified)),
+                            Item::Archive(_) => (StoredKind::Archive, None),
+                        };
+                        state.record_file(
+                            &self.file_key(name, &remote_dir, &path),
+                            &FileState {
+                                kind,
+                                size: node.size,
+                                modified,
+                                sha256: node.sha256.clone(),
+                                member_digest: digest,
+                                direct_upload: node.direct_upload,
+                                run_id: self.run_id,
+                                uploaded_at: self.deps.clock.now(),
+                            },
+                        );
+                        state.record_run_file(
+                            self.run_id,
+                            &RunFileRecord {
+                                source: name.to_owned(),
+                                relative_path: path.clone(),
+                                outcome: FileOutcome::Succeeded,
+                                reason: None,
+                                bytes_sent: Some(node.size),
+                                upload_time: Some(upload_time),
+                            },
+                        );
+                    }
                     nodes.push(node);
                 }
                 Err(reason) => {
@@ -334,6 +459,8 @@ impl Run {
         failures.sort_by(|a: &Problem, b: &Problem| compare_paths(&a.path, &b.path));
 
         self.check_cancelled()?;
+        // The Manifest never claims more than the Upload State holds.
+        self.flush_state().await;
         self.phase(Phase::Manifest, Some(name));
         self.upload_manifest(
             name,
@@ -348,10 +475,79 @@ impl Run {
         Ok(())
     }
 
+    fn file_key(&self, source: &str, remote_dir: &str, relative_path: &str) -> FileKey {
+        FileKey {
+            destination: format!(
+                "{}:{}",
+                self.config.sftp.host.as_deref().unwrap_or_default(),
+                self.config.sftp.port
+            ),
+            remote_path: remote_dir.to_owned(),
+            source: source.to_owned(),
+            relative_path: relative_path.to_owned(),
+        }
+    }
+
+    /// Decides per listed file whether it is already delivered unchanged.
+    /// Same size and modified time: skip. Same size, other modified time:
+    /// hash it and skip if the content is the same (the new modified time is
+    /// recorded). Anything else uploads.
+    async fn plan(
+        &self,
+        name: &str,
+        remote_dir: &str,
+        source: &dyn Source,
+        files: &[SourceFile],
+    ) -> Result<(Vec<Plan>, HashMap<String, FileState>), Stop> {
+        let Some(state) = &self.state else {
+            return Ok((files.iter().map(|_| Plan::Upload).collect(), HashMap::new()));
+        };
+        self.phase(Phase::Planning, Some(name));
+        let key = self.file_key(name, remote_dir, "");
+        let loaded = {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                state.source_files(&key.destination, &key.remote_path, &key.source)
+            })
+            .await
+            .unwrap_or_else(|e| Err(StateError::Database(e.to_string())))
+        };
+        let known: HashMap<String, FileState> = loaded.unwrap_or_else(|e| {
+            self.warn(Some(name), format!("{e}; uploading every file"));
+            HashMap::new()
+        });
+
+        let mut plans = Vec::with_capacity(files.len());
+        for file in files {
+            self.check_cancelled()?;
+            let plan = match known.get(&file.relative_path) {
+                Some(stored) if stored.kind == StoredKind::File && stored.size == file.size => {
+                    if stored.modified == Some(file.modified) {
+                        Plan::Skip(stored_node(file, stored))
+                    } else if self.same_content(name, source, file, stored).await {
+                        state.record_file(
+                            &self.file_key(name, remote_dir, &file.relative_path),
+                            &FileState {
+                                modified: Some(file.modified),
+                                ..stored.clone()
+                            },
+                        );
+                        Plan::Skip(stored_node(file, stored))
+                    } else {
+                        Plan::Upload
+                    }
+                }
+                _ => Plan::Upload,
+            };
+            plans.push(plan);
+        }
+        Ok((plans, known))
+    }
+
     /// Plans the Source's files with the legacy `archive.rules`.
-    fn plan(&self, source: &str, files: &[SourceFile]) -> Plan {
+    fn archive_plan(&self, source: &str, files: &[SourceFile]) -> ArchivePlan {
         if self.rules.is_empty() {
-            return Plan {
+            return ArchivePlan {
                 as_is: (0..files.len()).collect(),
                 archives: Vec::new(),
             };
@@ -368,6 +564,26 @@ impl Run {
             date: self.started_at.to_offset(time::UtcOffset::UTC).date(),
         };
         self.rules.plan(&plan_files, &names)
+    }
+
+    /// Records a file or Archive already delivered unchanged.
+    fn skip(
+        &mut self,
+        source: &str,
+        path: &str,
+        node: ManifestNode,
+        nodes: &mut Vec<ManifestNode>,
+    ) {
+        self.totals.skipped += 1;
+        self.emit(RunEvent::FileOutcome {
+            source: source.to_owned(),
+            path: path.to_owned(),
+            outcome: FileOutcome::Skipped,
+            reason: Some("unchanged".to_owned()),
+            bytes_sent: None,
+            upload_time: None,
+        });
+        nodes.push(node);
     }
 
     /// Builds one Archive in the Staging Folder. The inner result is the
@@ -424,6 +640,19 @@ impl Run {
         files: &[SourceFile],
         failures: &mut Vec<Problem>,
     ) {
+        if let Some(state) = &self.state {
+            state.record_run_file(
+                self.run_id,
+                &RunFileRecord {
+                    source: source.to_owned(),
+                    relative_path: path.to_owned(),
+                    outcome: FileOutcome::Failed,
+                    reason: Some(reason.clone()),
+                    bytes_sent: None,
+                    upload_time: None,
+                },
+            );
+        }
         self.totals.failed += 1;
         self.emit(RunEvent::FileOutcome {
             source: source.to_owned(),
@@ -434,7 +663,7 @@ impl Run {
             upload_time: None,
         });
         match item {
-            Item::File(_) => failures.push(Problem {
+            Item::File(..) => failures.push(Problem {
                 path: path.to_owned(),
                 reason,
             }),
@@ -443,6 +672,36 @@ impl Run {
                 reason: format!("Archive {path}: {reason}"),
             })),
         }
+    }
+
+    /// Hashes a Source file and compares it with what was delivered.
+    async fn same_content(
+        &self,
+        name: &str,
+        source: &dyn Source,
+        file: &SourceFile,
+        stored: &FileState,
+    ) -> bool {
+        self.emit(RunEvent::FileOutcome {
+            source: name.to_owned(),
+            path: file.relative_path.clone(),
+            outcome: FileOutcome::Hashing,
+            reason: None,
+            bytes_sent: None,
+            upload_time: None,
+        });
+        let Ok(reader) = source.open_read(&file.relative_path).await else {
+            return false;
+        };
+        let mut hashing = HashingReader::new(reader);
+        if tokio::io::copy(&mut hashing, &mut tokio::io::sink())
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let (size, sha256) = hashing.finish();
+        size == stored.size && sha256.eq_ignore_ascii_case(&stored.sha256)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -503,23 +762,49 @@ impl Run {
     }
 }
 
-/// One object to upload: a file as-is or an Archive.
+/// One object to upload: a file as-is (with its plan) or an Archive.
 enum Item<'a> {
-    File(&'a SourceFile),
+    File(&'a SourceFile, Plan),
     Archive(&'a PlannedArchive),
 }
 
 impl Item<'_> {
     fn path(&self) -> &str {
         match self {
-            Item::File(file) => &file.relative_path,
+            Item::File(file, _) => &file.relative_path,
             Item::Archive(archive) => &archive.path,
         }
     }
 }
 
+/// The Upload State digest of a built Archive's member list.
+fn member_digest(built: &BuiltArchive) -> String {
+    archive_member_digest(
+        built
+            .members
+            .iter()
+            .map(|m| (m.path.as_str(), m.size, m.sha256.as_str())),
+    )
+}
+
+/// The Manifest node of a built Archive.
+fn archive_node(archive: &PlannedArchive, built: BuiltArchive) -> ManifestNode {
+    let node = ManifestNode::archive(
+        archive.path.clone(),
+        built.size,
+        built.sha256,
+        built.members,
+    )
+    .with_rule(archive.rule.clone());
+    match &archive.entry_base {
+        Some(base) => node.with_entry_base(base.clone()),
+        None => node,
+    }
+}
+
 /// Uploads a built Archive from the Staging Folder (the staged file is
-/// deleted afterwards either way). Returns its Manifest node.
+/// deleted afterwards either way). Returns its Manifest node and member
+/// digest.
 async fn upload_archive(
     session: &mut dyn RemoteSession,
     archive: &PlannedArchive,
@@ -528,7 +813,7 @@ async fn upload_archive(
     strategy: UploadStrategy,
     known_dirs: &mut HashSet<String>,
     acked: &AckedBytes,
-) -> Result<ManifestNode, String> {
+) -> Result<(ManifestNode, Option<String>), String> {
     let target = join_remote(remote_dir, &archive.path);
     let parent = parent_of(&target);
     ensure_dir(session, known_dirs, parent)
@@ -541,18 +826,10 @@ async fn upload_archive(
     // Close the handle now, so the staged file can be deleted (Windows).
     drop(staged.into_std().await);
     uploaded.map_err(|e| format!("upload failed: {e}"))?;
-    let mut node = ManifestNode::archive(
-        archive.path.clone(),
-        built.size,
-        built.sha256,
-        built.members,
-    )
-    .with_rule(archive.rule.clone());
-    if let Some(base) = &archive.entry_base {
-        node = node.with_entry_base(base.clone());
-    }
+    let digest = member_digest(&built);
+    let mut node = archive_node(archive, built);
     node.direct_upload = strategy == UploadStrategy::Direct;
-    Ok(node)
+    Ok((node, Some(digest)))
 }
 
 /// The parent directory of an absolute remote path.
@@ -622,4 +899,23 @@ async fn upload_file(
     let mut node = ManifestNode::file(file.relative_path.clone(), size, sha256);
     node.direct_upload = strategy == UploadStrategy::Direct;
     Ok(node)
+}
+
+/// The Manifest node of a file skipped as already delivered.
+fn stored_node(file: &SourceFile, stored: &FileState) -> ManifestNode {
+    let mut node = ManifestNode::file(
+        file.relative_path.clone(),
+        stored.size,
+        stored.sha256.clone(),
+    );
+    node.direct_upload = stored.direct_upload;
+    node
+}
+
+/// The account starting the Run, for the Run History.
+fn account_name() -> String {
+    ["USER", "USERNAME", "LOGNAME"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "unknown".to_owned())
 }

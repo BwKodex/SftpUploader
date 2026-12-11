@@ -1,0 +1,832 @@
+//! The Upload State: one SQLite database in WAL mode holding the latest known
+//! state of every uploaded file and Archive, plus the Run History
+//! (docs/spec/state-secrets-config.md).
+//!
+//! Every write goes through one writer thread fed by a channel. It commits a
+//! batch at 200 rows or 250 ms, whichever comes first, and whenever a caller
+//! asks with [`StateStore::flush`]. Reads use short-lived connections of their
+//! own, so they see what has been committed, not what is still queued.
+//!
+//! Losing the database costs a re-upload, never correctness: a write that
+//! fails is reported by the next flush and otherwise forgotten.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sftpuploader_core::hash::Sha256Hasher;
+use sftpuploader_core::manifest::compare_paths;
+use sftpuploader_core::run::FileOutcome;
+use time::OffsetDateTime;
+use tokio::sync::oneshot;
+
+use crate::run::{RunId, Totals};
+
+/// The database file inside the Data Directory.
+pub const DATABASE_FILE: &str = "state.db";
+
+/// A batch commits once it holds this many rows...
+pub const BATCH_ROWS: usize = 200;
+/// ...or once its first row has waited this long.
+pub const BATCH_WAIT: Duration = Duration::from_millis(250);
+/// Run History older than this is pruned at the start of a Run (the .NET
+/// value, `state.run_files_retention_days`).
+pub const DEFAULT_HISTORY_RETENTION: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The machine-wide Data Directory's default location on this OS. It is
+/// created by an administrator (`--init-data-dir`), never implicitly.
+pub fn default_data_dir() -> PathBuf {
+    if cfg!(windows) {
+        let base = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+        PathBuf::from(base).join("SftpUploader")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/Users/Shared/SftpUploader")
+    } else {
+        PathBuf::from("/var/lib/sftpuploader")
+    }
+}
+
+/// Forward-only migrations; entry `i` takes the schema from version `i` to
+/// `i + 1`. Never edit a released entry: append a new one.
+const MIGRATIONS: &[&str] = &[
+    // 1: files, runs, run_files.
+    r#"
+    CREATE TABLE files (
+        destination   TEXT    NOT NULL,
+        remote_path   TEXT    NOT NULL,
+        source        TEXT    NOT NULL,
+        relative_path TEXT    NOT NULL,
+        kind          TEXT    NOT NULL,
+        size          INTEGER NOT NULL,
+        modified_ns   INTEGER,
+        sha256        BLOB    NOT NULL,
+        member_digest BLOB,
+        direct_upload INTEGER NOT NULL,
+        last_run_id   TEXT    NOT NULL,
+        uploaded_ns   INTEGER NOT NULL,
+        PRIMARY KEY (destination, remote_path, source, relative_path)
+    ) WITHOUT ROWID;
+    CREATE TABLE runs (
+        run_id       TEXT    PRIMARY KEY,
+        mode         TEXT    NOT NULL,
+        retry_of     TEXT,
+        started_by   TEXT    NOT NULL,
+        machine      TEXT    NOT NULL,
+        started_ns   INTEGER NOT NULL,
+        heartbeat_ns INTEGER,
+        finished_ns  INTEGER,
+        status       TEXT    NOT NULL,
+        exit_code    INTEGER,
+        succeeded    INTEGER NOT NULL DEFAULT 0,
+        skipped      INTEGER NOT NULL DEFAULT 0,
+        failed       INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX runs_by_start ON runs (started_ns);
+    CREATE TABLE run_files (
+        run_id         TEXT    NOT NULL,
+        source         TEXT    NOT NULL,
+        relative_path  TEXT    NOT NULL,
+        outcome        TEXT    NOT NULL,
+        reason         TEXT,
+        bytes_sent     INTEGER,
+        upload_time_ms INTEGER,
+        PRIMARY KEY (run_id, source, relative_path)
+    ) WITHOUT ROWID;
+    "#,
+];
+
+/// Why the Upload State cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StateError {
+    /// The database was written by a newer tool; it is never downgraded.
+    TooNew { found: u32, supported: u32 },
+    /// SQLite or file-system trouble.
+    Database(String),
+    /// The writer thread has stopped.
+    WriterGone,
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StateError::TooNew { found, supported } => write!(
+                f,
+                "the Upload State has schema version {found}, newer than this tool supports \
+                 ({supported}); use a newer SftpUploader"
+            ),
+            StateError::Database(message) => write!(f, "Upload State: {message}"),
+            StateError::WriterGone => write!(f, "the Upload State writer has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for StateError {}
+
+impl From<rusqlite::Error> for StateError {
+    fn from(e: rusqlite::Error) -> Self {
+        StateError::Database(e.to_string())
+    }
+}
+
+/// The identity of a file or Archive in the Upload State.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileKey {
+    /// `host:port` of the SFTP server.
+    pub destination: String,
+    /// The Source's Remote Path on that server.
+    pub remote_path: String,
+    /// The Source name.
+    pub source: String,
+    /// Source-relative path, forward slashes.
+    pub relative_path: String,
+}
+
+/// What was stored for one file or Archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredKind {
+    File,
+    Archive,
+}
+
+/// The latest known delivered state of one file or Archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileState {
+    pub kind: StoredKind,
+    /// Uploaded size in bytes.
+    pub size: u64,
+    /// The Source's modified time when it was delivered (`None` for Archives
+    /// or when it could not be stored).
+    pub modified: Option<OffsetDateTime>,
+    /// SHA-256 of the uploaded bytes, lower-case hex.
+    pub sha256: String,
+    /// For Archives: [`archive_member_digest`] of the member list.
+    pub member_digest: Option<String>,
+    pub direct_upload: bool,
+    /// The Run that delivered it.
+    pub run_id: RunId,
+    pub uploaded_at: OffsetDateTime,
+}
+
+/// Where a Run is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Running,
+    Finished,
+    /// Set by the recovery of crashed Runs (stale heartbeat).
+    Abandoned,
+}
+
+impl RunStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Finished => "finished",
+            RunStatus::Abandoned => "abandoned",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "finished" => RunStatus::Finished,
+            "abandoned" => RunStatus::Abandoned,
+            _ => RunStatus::Running,
+        }
+    }
+}
+
+impl fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One Run in the Run History.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    pub run_id: RunId,
+    /// `upload`, `dryRun`, `scan` or `retry`.
+    pub mode: String,
+    pub retry_of: Option<RunId>,
+    /// The account that started it.
+    pub started_by: String,
+    pub machine: String,
+    pub started_at: OffsetDateTime,
+    pub finished_at: Option<OffsetDateTime>,
+    pub status: RunStatus,
+    pub exit_code: Option<u8>,
+    pub totals: Totals,
+}
+
+/// One file's outcome in one Run. Skipped files are counted in the Run's
+/// totals but get no row of their own (it would grow the history by every
+/// unchanged file on every Run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFileRecord {
+    pub source: String,
+    pub relative_path: String,
+    pub outcome: FileOutcome,
+    pub reason: Option<String>,
+    pub bytes_sent: Option<u64>,
+    pub upload_time: Option<Duration>,
+}
+
+/// Counters for the scale targets (fewer than one commit per ten files).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateStats {
+    /// Committed write transactions.
+    pub commits: u64,
+    /// Rows written by those transactions.
+    pub rows: u64,
+}
+
+/// The Upload State of one Data Directory. Cheap to clone; the writer thread
+/// stops (after a final commit) when the last clone is dropped.
+#[derive(Clone)]
+pub struct StateStore {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    path: PathBuf,
+    history_retention: Duration,
+    tx: Mutex<Option<mpsc::Sender<Op>>>,
+    counters: Arc<Counters>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Counters {
+    commits: AtomicU64,
+    rows: AtomicU64,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Some(handle) = self.writer.lock().ok().and_then(|mut w| w.take()) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl StateStore {
+    /// The schema version this tool writes.
+    pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+    /// Opens (creating and migrating if needed) `state.db` in `data_dir`.
+    pub fn open_in(data_dir: &Path) -> Result<Self, StateError> {
+        Self::open(&data_dir.join(DATABASE_FILE))
+    }
+
+    /// Opens (creating and migrating if needed) the database at `path`.
+    /// A database from a newer tool is refused with [`StateError::TooNew`].
+    pub fn open(path: &Path) -> Result<Self, StateError> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        check_version(&db)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        migrate(&mut db)?;
+
+        let (tx, rx) = mpsc::channel();
+        let counters = Arc::new(Counters::default());
+        let writer = {
+            let counters = counters.clone();
+            std::thread::Builder::new()
+                .name("upload-state-writer".to_owned())
+                .spawn(move || Writer::new(db, counters).run(rx))
+                .map_err(|e| StateError::Database(format!("cannot start the writer: {e}")))?
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                path: path.to_owned(),
+                history_retention: DEFAULT_HISTORY_RETENTION,
+                tx: Mutex::new(Some(tx)),
+                counters,
+                writer: Mutex::new(Some(writer)),
+            }),
+        })
+    }
+
+    /// Sets how long Run History is kept (call before cloning the store).
+    pub fn with_history_retention(mut self, retention: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.history_retention = retention;
+        }
+        self
+    }
+
+    pub fn history_retention(&self) -> Duration {
+        self.inner.history_retention
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn stats(&self) -> StateStats {
+        StateStats {
+            commits: self.inner.counters.commits.load(Ordering::Relaxed),
+            rows: self.inner.counters.rows.load(Ordering::Relaxed),
+        }
+    }
+
+    // ----- writes (queued; committed in batches) -----
+
+    /// Records the start of a Run (status Running).
+    pub fn record_run_started(&self, run: &RunRecord) {
+        self.send(Op::Row(Row::RunStarted(run.clone())));
+    }
+
+    /// Records how a Run ended (status Finished).
+    pub fn record_run_finished(
+        &self,
+        run_id: RunId,
+        finished_at: OffsetDateTime,
+        exit_code: u8,
+        totals: Totals,
+    ) {
+        self.send(Op::Row(Row::RunFinished {
+            run_id,
+            finished_at,
+            exit_code,
+            totals,
+        }));
+    }
+
+    /// Records that `key` now holds `state` on the server.
+    pub fn record_file(&self, key: &FileKey, state: &FileState) {
+        self.send(Op::Row(Row::File(key.clone(), state.clone())));
+    }
+
+    /// Records one file's outcome in a Run.
+    pub fn record_run_file(&self, run_id: RunId, file: &RunFileRecord) {
+        self.send(Op::Row(Row::RunFile(run_id, file.clone())));
+    }
+
+    /// Commits everything queued so far. Returns the first write error since
+    /// the previous flush, if any.
+    pub async fn flush(&self) -> Result<(), StateError> {
+        let (reply, done) = oneshot::channel();
+        self.send(Op::Flush(reply));
+        done.await.unwrap_or(Err(StateError::WriterGone))
+    }
+
+    /// [`flush`](Self::flush) for synchronous callers (not inside a Tokio
+    /// runtime).
+    pub fn flush_blocking(&self) -> Result<(), StateError> {
+        let (reply, done) = oneshot::channel();
+        self.send(Op::Flush(reply));
+        done.blocking_recv().unwrap_or(Err(StateError::WriterGone))
+    }
+
+    /// Deletes finished Runs (and their file outcomes) that finished before
+    /// `before`. Per-file state is never pruned. Returns the Runs deleted.
+    pub async fn prune_history(&self, before: OffsetDateTime) -> Result<u64, StateError> {
+        let (reply, done) = oneshot::channel();
+        self.send(Op::Prune {
+            before_ns: nanos(before).unwrap_or(i64::MIN),
+            reply,
+        });
+        done.await.unwrap_or(Err(StateError::WriterGone))
+    }
+
+    fn send(&self, op: Op) {
+        // A stopped writer means the state is lost for this Run; the next
+        // flush reports it.
+        if let Ok(tx) = self.inner.tx.lock()
+            && let Some(tx) = tx.as_ref()
+        {
+            let _ = tx.send(op);
+        }
+    }
+
+    // ----- reads (committed data only) -----
+
+    fn reader(&self) -> Result<Connection, StateError> {
+        let db = Connection::open_with_flags(
+            &self.inner.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(db)
+    }
+
+    /// The stored state of one file or Archive.
+    pub fn file_state(&self, key: &FileKey) -> Result<Option<FileState>, StateError> {
+        let db = self.reader()?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {FILE_COLUMNS} FROM files \
+             WHERE destination = ?1 AND remote_path = ?2 AND source = ?3 AND relative_path = ?4"
+        ))?;
+        Ok(stmt
+            .query_row(
+                params![
+                    key.destination,
+                    key.remote_path,
+                    key.source,
+                    key.relative_path
+                ],
+                |row| file_state_from(row, 0),
+            )
+            .optional()?)
+    }
+
+    /// Every stored file and Archive of one Source at one Destination and
+    /// Remote Path, by relative path.
+    pub fn source_files(
+        &self,
+        destination: &str,
+        remote_path: &str,
+        source: &str,
+    ) -> Result<HashMap<String, FileState>, StateError> {
+        let db = self.reader()?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT relative_path, {FILE_COLUMNS} FROM files \
+             WHERE destination = ?1 AND remote_path = ?2 AND source = ?3"
+        ))?;
+        let rows = stmt.query_map(params![destination, remote_path, source], |row| {
+            Ok((row.get::<_, String>(0)?, file_state_from(row, 1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The Run History, newest first.
+    pub fn list_runs(&self) -> Result<Vec<RunRecord>, StateError> {
+        let db = self.reader()?;
+        let mut stmt = db.prepare(
+            "SELECT run_id, mode, retry_of, started_by, machine, started_ns, finished_ns, \
+                    status, exit_code, succeeded, skipped, failed \
+             FROM runs ORDER BY started_ns DESC, run_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RunRecord {
+                run_id: uuid_from(row, 0)?,
+                mode: row.get(1)?,
+                retry_of: row
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|s| RunId::parse_str(&s).ok()),
+                started_by: row.get(3)?,
+                machine: row.get(4)?,
+                started_at: time_from(row.get(5)?),
+                finished_at: row.get::<_, Option<i64>>(6)?.map(time_from),
+                status: RunStatus::parse(&row.get::<_, String>(7)?),
+                exit_code: row.get(8)?,
+                totals: Totals {
+                    succeeded: row.get(9)?,
+                    skipped: row.get(10)?,
+                    failed: row.get(11)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The recorded file outcomes of one Run, by Source then path.
+    pub fn run_files(&self, run_id: RunId) -> Result<Vec<RunFileRecord>, StateError> {
+        let db = self.reader()?;
+        let mut stmt = db.prepare(
+            "SELECT source, relative_path, outcome, reason, bytes_sent, upload_time_ms \
+             FROM run_files WHERE run_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![run_id.to_string()], |row| {
+            Ok(RunFileRecord {
+                source: row.get(0)?,
+                relative_path: row.get(1)?,
+                outcome: outcome_from(&row.get::<_, String>(2)?),
+                reason: row.get(3)?,
+                bytes_sent: row.get(4)?,
+                upload_time: row.get::<_, Option<u64>>(5)?.map(Duration::from_millis),
+            })
+        })?;
+        let mut files: Vec<RunFileRecord> = rows.collect::<Result<_, _>>()?;
+        files.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| compare_paths(&a.relative_path, &b.relative_path))
+        });
+        Ok(files)
+    }
+}
+
+/// A digest of an Archive's member list (paths, sizes, hashes), independent
+/// of the order given. A changed, added or removed member changes it, so the
+/// Archive is uploaded again.
+pub fn archive_member_digest<'a>(
+    members: impl IntoIterator<Item = (&'a str, u64, &'a str)>,
+) -> String {
+    let mut members: Vec<_> = members.into_iter().collect();
+    members.sort_by(|a, b| compare_paths(a.0, b.0));
+    let mut hasher = Sha256Hasher::new();
+    for (path, size, sha256) in members {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(size.to_string().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(sha256.to_ascii_lowercase().as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finish_hex()
+}
+
+// ----- schema -----
+
+fn user_version(db: &Connection) -> Result<u32, StateError> {
+    Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+fn check_version(db: &Connection) -> Result<u32, StateError> {
+    let found = user_version(db)?;
+    if found > StateStore::SCHEMA_VERSION {
+        return Err(StateError::TooNew {
+            found,
+            supported: StateStore::SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+fn migrate(db: &mut Connection) -> Result<(), StateError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-read under the write lock: another process may have migrated.
+    let from = check_version(&tx)?;
+    for (version, sql) in MIGRATIONS.iter().enumerate().skip(from as usize) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", version as u32 + 1)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+const FILE_COLUMNS: &str =
+    "kind, size, modified_ns, sha256, member_digest, direct_upload, last_run_id, uploaded_ns";
+
+/// Reads the [`FILE_COLUMNS`] starting at column `at`.
+fn file_state_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<FileState> {
+    Ok(FileState {
+        kind: match row.get::<_, String>(at)?.as_str() {
+            "archive" => StoredKind::Archive,
+            _ => StoredKind::File,
+        },
+        size: row.get(at + 1)?,
+        modified: row.get::<_, Option<i64>>(at + 2)?.map(time_from),
+        sha256: hex::encode(row.get::<_, Vec<u8>>(at + 3)?),
+        member_digest: row.get::<_, Option<Vec<u8>>>(at + 4)?.map(hex::encode),
+        direct_upload: row.get(at + 5)?,
+        run_id: uuid_from(row, at + 6)?,
+        uploaded_at: time_from(row.get(at + 7)?),
+    })
+}
+
+fn uuid_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<RunId> {
+    let text: String = row.get(at)?;
+    RunId::parse_str(&text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(at, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn nanos(t: OffsetDateTime) -> Option<i64> {
+    i64::try_from(t.unix_timestamp_nanos()).ok()
+}
+
+fn time_from(ns: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn outcome_name(outcome: FileOutcome) -> &'static str {
+    match outcome {
+        FileOutcome::Pending => "pending",
+        FileOutcome::Hashing => "hashing",
+        FileOutcome::Uploading => "uploading",
+        FileOutcome::Verifying => "verifying",
+        FileOutcome::Succeeded => "succeeded",
+        FileOutcome::Failed => "failed",
+        FileOutcome::Skipped => "skipped",
+        FileOutcome::Ignored => "ignored",
+    }
+}
+
+fn outcome_from(text: &str) -> FileOutcome {
+    match text {
+        "pending" => FileOutcome::Pending,
+        "hashing" => FileOutcome::Hashing,
+        "uploading" => FileOutcome::Uploading,
+        "verifying" => FileOutcome::Verifying,
+        "succeeded" => FileOutcome::Succeeded,
+        "skipped" => FileOutcome::Skipped,
+        "ignored" => FileOutcome::Ignored,
+        _ => FileOutcome::Failed,
+    }
+}
+
+// ----- the writer thread -----
+
+enum Op {
+    Row(Row),
+    Flush(oneshot::Sender<Result<(), StateError>>),
+    Prune {
+        before_ns: i64,
+        reply: oneshot::Sender<Result<u64, StateError>>,
+    },
+}
+
+enum Row {
+    RunStarted(RunRecord),
+    RunFinished {
+        run_id: RunId,
+        finished_at: OffsetDateTime,
+        exit_code: u8,
+        totals: Totals,
+    },
+    File(FileKey, FileState),
+    RunFile(RunId, RunFileRecord),
+}
+
+struct Writer {
+    db: Connection,
+    counters: Arc<Counters>,
+    pending: Vec<Row>,
+    oldest: Option<Instant>,
+    /// The first failure since the last flush.
+    error: Option<StateError>,
+}
+
+impl Writer {
+    fn new(db: Connection, counters: Arc<Counters>) -> Self {
+        Self {
+            db,
+            counters,
+            pending: Vec::with_capacity(BATCH_ROWS),
+            oldest: None,
+            error: None,
+        }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Op>) {
+        loop {
+            let op = match self.oldest {
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                Some(oldest) => {
+                    rx.recv_timeout((oldest + BATCH_WAIT).saturating_duration_since(Instant::now()))
+                }
+            };
+            match op {
+                Ok(Op::Row(row)) => {
+                    self.pending.push(row);
+                    self.oldest.get_or_insert_with(Instant::now);
+                    if self.pending.len() >= BATCH_ROWS {
+                        self.commit();
+                    }
+                }
+                Ok(Op::Flush(reply)) => {
+                    self.commit();
+                    let _ = reply.send(self.error.take().map_or(Ok(()), Err));
+                }
+                Ok(Op::Prune { before_ns, reply }) => {
+                    self.commit();
+                    let _ = reply.send(self.prune(before_ns));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => self.commit(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.commit();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn commit(&mut self) {
+        self.oldest = None;
+        if self.pending.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.pending);
+        let count = rows.len() as u64;
+        match write_batch(&mut self.db, rows) {
+            Ok(()) => {
+                self.counters.commits.fetch_add(1, Ordering::Relaxed);
+                self.counters.rows.fetch_add(count, Ordering::Relaxed);
+            }
+            Err(e) => {
+                self.error.get_or_insert(e);
+            }
+        }
+        self.pending.reserve(BATCH_ROWS);
+    }
+
+    fn prune(&mut self, before_ns: i64) -> Result<u64, StateError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM run_files WHERE run_id IN \
+             (SELECT run_id FROM runs WHERE finished_ns IS NOT NULL AND finished_ns < ?1)",
+            params![before_ns],
+        )?;
+        let runs = tx.execute(
+            "DELETE FROM runs WHERE finished_ns IS NOT NULL AND finished_ns < ?1",
+            params![before_ns],
+        )?;
+        tx.commit()?;
+        Ok(runs as u64)
+    }
+}
+
+fn write_batch(db: &mut Connection, rows: Vec<Row>) -> Result<(), StateError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for row in rows {
+        match row {
+            Row::RunStarted(run) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO runs (run_id, mode, retry_of, started_by, machine, \
+                     started_ns, heartbeat_ns, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                )?
+                .execute(params![
+                    run.run_id.to_string(),
+                    run.mode,
+                    run.retry_of.map(|id| id.to_string()),
+                    run.started_by,
+                    run.machine,
+                    nanos(run.started_at).unwrap_or(0),
+                    run.status.as_str(),
+                ])?;
+            }
+            Row::RunFinished {
+                run_id,
+                finished_at,
+                exit_code,
+                totals,
+            } => {
+                tx.prepare_cached(
+                    "UPDATE runs SET finished_ns = ?2, status = 'finished', exit_code = ?3, \
+                     succeeded = ?4, skipped = ?5, failed = ?6 WHERE run_id = ?1",
+                )?
+                .execute(params![
+                    run_id.to_string(),
+                    nanos(finished_at).unwrap_or(0),
+                    exit_code,
+                    totals.succeeded,
+                    totals.skipped,
+                    totals.failed,
+                ])?;
+            }
+            Row::File(key, state) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO files (destination, remote_path, source, \
+                     relative_path, kind, size, modified_ns, sha256, member_digest, \
+                     direct_upload, last_run_id, uploaded_ns) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?
+                .execute(params![
+                    key.destination,
+                    key.remote_path,
+                    key.source,
+                    key.relative_path,
+                    match state.kind {
+                        StoredKind::File => "file",
+                        StoredKind::Archive => "archive",
+                    },
+                    state.size,
+                    state.modified.and_then(nanos),
+                    hex::decode(&state.sha256).unwrap_or_default(),
+                    state
+                        .member_digest
+                        .as_deref()
+                        .map(|d| hex::decode(d).unwrap_or_default()),
+                    state.direct_upload,
+                    state.run_id.to_string(),
+                    nanos(state.uploaded_at).unwrap_or(0),
+                ])?;
+            }
+            Row::RunFile(run_id, file) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO run_files (run_id, source, relative_path, outcome, \
+                     reason, bytes_sent, upload_time_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?
+                .execute(params![
+                    run_id.to_string(),
+                    file.source,
+                    file.relative_path,
+                    outcome_name(file.outcome),
+                    file.reason,
+                    file.bytes_sent,
+                    file.upload_time
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                ])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}

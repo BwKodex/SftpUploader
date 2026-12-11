@@ -20,6 +20,7 @@ use crate::orchestrator;
 use crate::remote::Remote;
 use crate::secrets::SecretProvider;
 use crate::source::SourceFactory;
+use crate::state::StateStore;
 
 pub type RunId = Uuid;
 
@@ -36,11 +37,21 @@ pub struct EngineDeps {
 #[derive(Clone)]
 pub struct Engine {
     deps: EngineDeps,
+    state: Option<StateStore>,
 }
 
 impl Engine {
+    /// An engine without Upload State: every Run uploads every file and
+    /// nothing is recorded.
     pub fn new(deps: EngineDeps) -> Self {
-        Self { deps }
+        Self { deps, state: None }
+    }
+
+    /// Keeps the Upload State and Run History in `state`: unchanged files
+    /// are skipped, every Run is recorded and old history is pruned.
+    pub fn with_state(mut self, state: StateStore) -> Self {
+        self.state = Some(state);
+        self
     }
 
     /// Starts a Run on the current Tokio runtime and returns at once.
@@ -62,6 +73,7 @@ impl Engine {
                 events: events_tx,
                 progress: progress_tx,
                 cancel: cancel.clone(),
+                state: self.state.clone(),
             },
         ));
         RunHandle {

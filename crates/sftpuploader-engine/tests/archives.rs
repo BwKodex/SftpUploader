@@ -8,6 +8,7 @@ use sftpuploader_core::config::Config;
 use sftpuploader_core::hash::sha256_hex;
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use sftpuploader_engine::fakes::{FakeClock, FakeRemote, FakeSecrets, FakeSource, FakeSources};
+use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{Engine, EngineDeps, RunEvent, RunRequest};
 use time::macros::datetime;
 
@@ -318,4 +319,42 @@ grouping = "per_rule"
     let result = w.engine.start(request).join().await;
     assert_eq!(result.exit_code, ExitCode::ConfigError);
     assert_eq!(w.remote.connections(), 0);
+}
+
+#[tokio::test]
+async fn with_upload_state_an_unchanged_archive_is_skipped_and_a_changed_member_reuploads_it() {
+    let source = golden_source();
+    let state_dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open_in(state_dir.path()).unwrap();
+    let mut w = world(source.clone());
+    w.engine = w.engine.clone().with_state(store.clone());
+
+    let first = w.engine.start(w.request(PER_RULE)).join().await;
+    assert_eq!(first.totals.succeeded, 2);
+
+    w.remote.put("/upload/alpha/slides.zip", b"marker");
+    let second = w.engine.start(w.request(PER_RULE)).join().await;
+    assert_eq!(second.exit_code, ExitCode::Ok);
+    assert_eq!(second.totals.skipped, 2, "file and Archive unchanged");
+    assert_eq!(
+        w.remote.object("/upload/alpha/slides.zip").as_deref(),
+        Some(&b"marker"[..]),
+        "the unchanged Archive was not uploaded again"
+    );
+    let manifest = w.manifest();
+    assert_eq!(manifest["members"][1]["sha256"], sha256_hex(&golden()));
+    assert_eq!(manifest["members"][1]["rule"], "slides");
+
+    source.set_file(
+        "slide/tile-0001.jpg",
+        b"changed",
+        datetime!(2026-02-01 0:00 UTC),
+    );
+    let third = w.engine.start(w.request(PER_RULE)).join().await;
+    assert_eq!((third.totals.succeeded, third.totals.skipped), (1, 1));
+    assert_ne!(
+        w.remote.object("/upload/alpha/slides.zip").as_deref(),
+        Some(&b"marker"[..]),
+        "a changed member uploads its Archive again"
+    );
 }

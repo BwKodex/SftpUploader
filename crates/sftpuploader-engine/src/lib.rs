@@ -15,6 +15,7 @@ pub mod remote;
 mod run;
 pub mod secrets;
 pub mod source;
+pub mod state;
 
 pub use run::{
     ActiveTransfer, Engine, EngineDeps, Phase, ProgressSnapshot, ProgressWatch, RunEvent,
