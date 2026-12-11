@@ -317,3 +317,50 @@ fn companion_templates_may_only_use_known_placeholders() {
         "{lines:#?}"
     );
 }
+
+#[test]
+fn a_post_upload_move_needs_a_target_of_the_source_kind_outside_the_source() {
+    let (_dir, inputs) = machine(
+        r#"
+        schema_version = 1
+        [[source]]
+        name = "alpha"
+        directory = "/x"
+        after_upload.on_success = { action = "move" }
+        after_upload.on_failure = { action = "move", path = "/failed", bucket = "b" }
+        [[source]]
+        name = "beta"
+        type = "s3"
+        bucket = "data"
+        after_upload.on_success = { action = "move", path = "/done" }
+        [[source]]
+        name = "gamma"
+        directory = "/y"
+        after_upload.on_success = { action = "move", path = "/y/done" }
+        [[source]]
+        name = "delta"
+        directory = "/z"
+        after_upload.on_success = { action = "move", path = "/z-done" }
+        after_upload.on_failure = { action = "none" }
+        "#,
+    );
+    let lines = problem_lines(&inputs);
+    let moves: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("after_upload"))
+        .collect();
+    let expected = [
+        "Error source[alpha].after_upload.on_success.path |",
+        "Error source[alpha].after_upload.on_failure.bucket |",
+        "Error source[beta].after_upload.on_success.path |",
+        "Error source[beta].after_upload.on_success.prefix |",
+        "Error source[gamma].after_upload.on_success.path |",
+    ];
+    assert_eq!(moves.len(), expected.len(), "{lines:#?}");
+    for start in expected {
+        assert!(
+            moves.iter().any(|l| l.starts_with(start)),
+            "{start}: {lines:#?}"
+        );
+    }
+}

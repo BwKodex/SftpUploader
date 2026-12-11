@@ -240,3 +240,58 @@ async fn wrong_s3_credentials_stop_the_run_with_the_servers_reason_and_no_secret
     assert!(!problems.contains(ACCESS_KEY), "{problems}");
     assert!(remote.object("/upload/raw/a.txt").is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_upload_move_copies_each_object_to_the_target_prefix_and_never_overwrites() {
+    let Some(s3) = S3Server::start() else {
+        return;
+    };
+    s3.create_bucket(BUCKET);
+    s3.create_bucket("failed");
+    s3.put(BUCKET, "batch/a.txt", b"alpha");
+    s3.put(BUCKET, "batch/sub/b.txt", b"bravo");
+    s3.put(BUCKET, "batch/c.txt", b"charlie");
+    s3.put(BUCKET, "done/c.txt", b"already there");
+    let remote = FakeRemote::new();
+    remote.fail_uploads_to("/upload/raw/sub/b.txt", "permission denied");
+    let toml = format!(
+        "{FAKE_SFTP}\n{}after_upload.on_success = {{ action = \"move\", prefix = \"done\" }}\n\
+         after_upload.on_failure = {{ action = \"move\", bucket = \"failed\", prefix = \"x/\" }}\n",
+        s3.source_toml("raw", BUCKET, Some("batch"))
+    );
+
+    let (result, events) = run(
+        Engine::new(deps(Arc::new(remote), secrets())),
+        Config::from_toml_str(&toml).unwrap(),
+    )
+    .await;
+
+    assert_eq!(result.exit_code, ExitCode::SomeFailed);
+    let objects = |bucket: &str| {
+        let mut keys: Vec<String> = s3
+            .mc(&["ls", "--recursive", &format!("local/{bucket}")], None)
+            .lines()
+            .filter_map(|line| line.split_whitespace().last().map(str::to_owned))
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        objects(BUCKET),
+        ["batch/c.txt", "done/a.txt", "done/c.txt"],
+        "{:?}",
+        problems(&events)
+    );
+    assert_eq!(objects("failed"), ["x/sub/b.txt"]);
+    assert_eq!(
+        s3.mc(&["cat", "local/incoming/done/c.txt"], None),
+        "already there"
+    );
+    assert!(
+        problems(&events)
+            .iter()
+            .any(|p| p.contains("c.txt") && p.contains("exists")),
+        "{:?}",
+        problems(&events)
+    );
+}

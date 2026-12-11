@@ -102,6 +102,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE files ADD COLUMN missing_since_ns INTEGER;
     "#,
+    // 4: Moved Away files (Post-upload Move).
+    r#"
+    ALTER TABLE files ADD COLUMN moved_away INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// Reason recorded for the in-flight files of an Abandoned Run.
@@ -178,6 +182,9 @@ pub struct FileState {
     /// The Run that delivered it.
     pub run_id: RunId,
     pub uploaded_at: OffsetDateTime,
+    /// Moved Away: it left its Source through a Post-upload Move (it stays
+    /// in the Manifest and is never Missing).
+    pub moved_away: bool,
 }
 
 /// Where a Run is in its life.
@@ -409,6 +416,12 @@ impl StateStore {
             at_ns: nanos(at).unwrap_or(0),
             forget_before_ns: nanos(forget_before).unwrap_or(i64::MIN),
         }));
+    }
+
+    /// Records that `key` left its Source through a Post-upload Move (it is
+    /// Moved Away until it shows up in the Source again).
+    pub fn record_moved_away(&self, key: &FileKey) {
+        self.send(Op::Row(Row::MovedAway(key.clone())));
     }
 
     /// Records one file's outcome in a Run.
@@ -698,8 +711,8 @@ fn migrate(db: &mut Connection) -> Result<(), StateError> {
     Ok(())
 }
 
-const FILE_COLUMNS: &str =
-    "kind, size, modified_ns, sha256, member_digest, direct_upload, last_run_id, uploaded_ns";
+const FILE_COLUMNS: &str = "kind, size, modified_ns, sha256, member_digest, direct_upload, \
+                            last_run_id, uploaded_ns, moved_away";
 
 /// Reads the [`FILE_COLUMNS`] starting at column `at`.
 fn file_state_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<FileState> {
@@ -715,6 +728,7 @@ fn file_state_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<FileS
         direct_upload: row.get(at + 5)?,
         run_id: uuid_from(row, at + 6)?,
         uploaded_at: time_from(row.get(at + 7)?),
+        moved_away: row.get(at + 8)?,
     })
 }
 
@@ -793,6 +807,7 @@ enum Row {
     Heartbeat(RunId, OffsetDateTime),
     InFlight(RunId, InFlight),
     ClearInFlight(RunId, String, String),
+    MovedAway(FileKey),
     Listing {
         destination: String,
         remote_path: String,
@@ -1026,6 +1041,19 @@ fn write_batch(db: &mut Connection, rows: Vec<Row>) -> Result<(), StateError> {
                 )?
                 .execute(params![run_id.to_string(), source, relative_path])?;
             }
+            Row::MovedAway(key) => {
+                tx.prepare_cached(
+                    "UPDATE files SET moved_away = 1, missing_since_ns = NULL \
+                     WHERE destination = ?1 AND remote_path = ?2 AND source = ?3 \
+                     AND relative_path = ?4",
+                )?
+                .execute(params![
+                    key.destination,
+                    key.remote_path,
+                    key.source,
+                    key.relative_path
+                ])?;
+            }
             Row::Listing {
                 destination,
                 remote_path,
@@ -1034,21 +1062,23 @@ fn write_batch(db: &mut Connection, rows: Vec<Row>) -> Result<(), StateError> {
                 at_ns,
                 forget_before_ns,
             } => {
-                let stored: Vec<(String, bool)> = tx
+                let stored: Vec<(String, bool, bool)> = tx
                     .prepare_cached(
-                        "SELECT relative_path, missing_since_ns IS NOT NULL FROM files \
-                         WHERE destination = ?1 AND remote_path = ?2 AND source = ?3",
+                        "SELECT relative_path, missing_since_ns IS NOT NULL, moved_away \
+                         FROM files WHERE destination = ?1 AND remote_path = ?2 AND source = ?3",
                     )?
                     .query_map(params![destination, remote_path, source], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?
                     .collect::<Result<_, _>>()?;
                 let mut mark = tx.prepare_cached(
-                    "UPDATE files SET missing_since_ns = ?5 WHERE destination = ?1 \
-                     AND remote_path = ?2 AND source = ?3 AND relative_path = ?4",
+                    "UPDATE files SET missing_since_ns = ?5, moved_away = 0 WHERE \
+                     destination = ?1 AND remote_path = ?2 AND source = ?3 AND relative_path = ?4",
                 )?;
-                for (path, missing) in stored {
-                    let since = match (present.contains(&path), missing) {
+                for (path, missing, moved_away) in stored {
+                    // Present again: neither Missing nor Moved Away. Absent:
+                    // Missing from now on, unless it was Moved Away.
+                    let since = match (present.contains(&path), missing || moved_away) {
                         (true, true) => None,
                         (false, false) => Some(at_ns),
                         _ => continue,

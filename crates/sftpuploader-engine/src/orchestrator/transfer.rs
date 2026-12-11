@@ -484,6 +484,7 @@ impl Run {
                 direct_upload: node.direct_upload,
                 run_id: self.ctx.run_id,
                 uploaded_at: self.deps.clock.now(),
+                moved_away: false,
             },
             upload_time,
         );

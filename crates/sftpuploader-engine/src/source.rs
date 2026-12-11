@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sftpuploader_core::config::{SourceConfig, SourceType};
+use sftpuploader_core::config::{AfterUploadAction, AfterUploadKind, SourceConfig, SourceType};
+use sftpuploader_core::hash::Sha256Hasher;
 use time::OffsetDateTime;
 use tokio::io::AsyncRead;
 
@@ -38,6 +39,72 @@ pub trait Source: Send + Sync {
         &self,
         relative_path: &str,
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, SourceError>;
+
+    /// Post-upload Move: moves one file below `target`, keeping its
+    /// relative path. Never overwrites; the original is removed only once
+    /// its copy is checked.
+    async fn move_to(&self, relative_path: &str, target: &MoveTarget) -> Result<(), SourceError> {
+        let _ = target;
+        Err(SourceError::new(format!(
+            "cannot move {relative_path}: this Source does not support moving files"
+        )))
+    }
+}
+
+/// Where a Post-upload Move puts files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveTarget {
+    /// A directory (Directory Sources).
+    Directory(PathBuf),
+    /// A key prefix (empty or ending in `/`) in a bucket (S3 Sources);
+    /// `bucket: None` is the Source's own bucket.
+    Bucket {
+        bucket: Option<String>,
+        prefix: String,
+    },
+}
+
+impl MoveTarget {
+    /// The target of one `after_upload` action; `Ok(None)` for no move.
+    pub fn of(
+        config: &SourceConfig,
+        action: &AfterUploadAction,
+    ) -> Result<Option<Self>, SourceError> {
+        if action.action != AfterUploadKind::Move {
+            return Ok(None);
+        }
+        let missing = |key: &str| {
+            SourceError::new(format!(
+                "source '{}': a Post-upload Move needs a target `{key}`",
+                config.name
+            ))
+        };
+        match config.source_type {
+            SourceType::Directory => {
+                let path = action.path.as_deref().filter(|p| !p.is_empty());
+                Ok(Some(MoveTarget::Directory(
+                    path.ok_or_else(|| missing("path"))?.into(),
+                )))
+            }
+            SourceType::S3 => {
+                let prefix = action
+                    .prefix
+                    .as_deref()
+                    .map(|p| p.trim_start_matches('/'))
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| missing("prefix"))?;
+                let prefix = if prefix.ends_with('/') {
+                    prefix.to_owned()
+                } else {
+                    format!("{prefix}/")
+                };
+                Ok(Some(MoveTarget::Bucket {
+                    bucket: action.bucket.clone().filter(|b| !b.is_empty()),
+                    prefix,
+                }))
+            }
+        }
+    }
 }
 
 /// Builds the [`Source`] of one configured Source.
@@ -183,5 +250,84 @@ impl Source for DirectorySource {
             .await
             .map_err(|e| SourceError::new(format!("cannot open {relative_path}: {e}")))?;
         Ok(Box::new(file))
+    }
+
+    async fn move_to(&self, relative_path: &str, target: &MoveTarget) -> Result<(), SourceError> {
+        let MoveTarget::Directory(dir) = target else {
+            return Err(SourceError::new(format!(
+                "cannot move {relative_path}: a directory Source moves to a directory"
+            )));
+        };
+        let from = self.path_of(relative_path);
+        let to = relative_path
+            .split('/')
+            .fold(dir.clone(), |path, part| path.join(part));
+        let shown = to.display().to_string();
+        tokio::task::spawn_blocking(move || move_file(&from, &to))
+            .await
+            .map_err(|e| SourceError::new(format!("move stopped: {e}")))?
+            .map_err(|e| SourceError::new(format!("cannot move {relative_path} to {shown}: {e}")))
+    }
+}
+
+/// Moves `from` to `to` without overwriting: a hard link where the file
+/// system allows it, else a copy that is read back and compared before the
+/// original is removed.
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => return std::fs::remove_file(from),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(Error::new(ErrorKind::AlreadyExists, "the target exists"));
+        }
+        // Another file system, or no hard links: copy instead.
+        Err(_) => {}
+    }
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => Error::new(ErrorKind::AlreadyExists, "the target exists"),
+            _ => e,
+        })?;
+    let copied = (|| {
+        let original = hash_copy(&mut std::fs::File::open(from)?, Some(&mut copy))?;
+        copy.sync_all()?;
+        let written = hash_copy(&mut std::fs::File::open(to)?, None)?;
+        if written != original {
+            return Err(Error::other("the copy does not match the original"));
+        }
+        Ok(())
+    })();
+    match copied {
+        Ok(()) => std::fs::remove_file(from),
+        Err(e) => {
+            let _ = std::fs::remove_file(to);
+            Err(e)
+        }
+    }
+}
+
+/// SHA-256 of everything in `input`, also written to `output` if given.
+fn hash_copy(
+    input: &mut std::fs::File,
+    mut output: Option<&mut std::fs::File>,
+) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    let mut hasher = Sha256Hasher::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(hasher.finish_hex());
+        }
+        hasher.update(&buffer[..n]);
+        if let Some(out) = output.as_mut() {
+            out.write_all(&buffer[..n])?;
+        }
     }
 }

@@ -75,6 +75,7 @@ fn delivered(size: u64) -> FileState {
         direct_upload: false,
         run_id: Uuid::nil(),
         uploaded_at: datetime!(2026-12-11 10:00:00 UTC),
+        moved_away: false,
     }
 }
 

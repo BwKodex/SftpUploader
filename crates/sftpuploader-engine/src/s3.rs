@@ -9,6 +9,11 @@
 //! `.` or `..` segments) are skipped. Modification times are cut to whole
 //! seconds, because `HEAD` reports them in seconds while listings may carry
 //! milliseconds, and the two must agree for a stat after reading.
+//!
+//! A Post-upload Move is a server-side copy (`PUT` with a signed
+//! `x-amz-copy-source`, conditional on the original's ETag), checked by
+//! `HEAD` (size and ETag, or both hashed when the ETags differ), then a
+//! `DELETE` of the original. An existing target is never overwritten.
 
 use std::time::Duration;
 
@@ -18,14 +23,16 @@ use reqwest::{Client, Response, StatusCode};
 use rusty_s3::actions::ListObjectsV2;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use sftpuploader_core::config::SourceConfig;
+use sftpuploader_core::hash::Sha256Hasher;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
 use crate::secrets::{SecretProvider, s3_access_key, s3_secret_key};
-use crate::source::{Source, SourceError, SourceFile};
+use crate::source::{MoveTarget, Source, SourceError, SourceFile};
 
 /// The region used when a Source sets none (also what MinIO expects).
 pub const DEFAULT_REGION: &str = "us-east-1";
@@ -41,6 +48,9 @@ const PAGE_SIZE: usize = 1000;
 pub struct S3Source {
     name: String,
     bucket: Bucket,
+    /// For other buckets (Post-upload Move targets).
+    endpoint: reqwest::Url,
+    style: UrlStyle,
     credentials: Credentials,
     /// Empty, or ends with `/`.
     prefix: String,
@@ -95,7 +105,7 @@ impl S3Source {
             Some(endpoint) => endpoint.to_owned(),
             None => format!("https://s3.{region}.amazonaws.com"),
         };
-        let endpoint = endpoint
+        let endpoint: reqwest::Url = endpoint
             .parse()
             .map_err(|e| err(format!("invalid `endpoint` {endpoint:?}: {e}")))?;
         let style = if config.force_path_style {
@@ -103,7 +113,7 @@ impl S3Source {
         } else {
             UrlStyle::VirtualHost
         };
-        let bucket = Bucket::new(endpoint, style, bucket_name, region).map_err(|e| {
+        let bucket = Bucket::new(endpoint.clone(), style, bucket_name, region).map_err(|e| {
             err(format!(
                 "cannot address the bucket ({e:?}); an IP address or a dotted bucket name \
                  needs `force_path_style = true`"
@@ -131,10 +141,64 @@ impl S3Source {
         Ok(Self {
             name: name.to_owned(),
             bucket,
+            endpoint,
+            style,
             credentials: Credentials::new(access.expose(), secret.expose()),
             prefix,
             client,
         })
+    }
+
+    /// `HEAD` of one object: its size and ETag, `None` when it is not there.
+    async fn head(&self, bucket: &Bucket, key: &str) -> Result<Option<(u64, String)>, SourceError> {
+        let url = bucket
+            .head_object(Some(&self.credentials), key)
+            .sign(SIGNATURE_LIFETIME);
+        let what = format!("stat of '{key}'");
+        let response = self.send(self.client.head(url), &what).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(self.status_error(&what, response).await);
+        }
+        let headers = response.headers();
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let size = header("content-length")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| self.error(&what, "no Content-Length"))?;
+        Ok(Some((
+            size,
+            header("etag").map(unquote).unwrap_or_default(),
+        )))
+    }
+
+    /// SHA-256 of one object's content.
+    async fn hash_of(&self, bucket: &Bucket, key: &str) -> Result<String, SourceError> {
+        let url = bucket
+            .get_object(Some(&self.credentials), key)
+            .sign(SIGNATURE_LIFETIME);
+        let what = format!("read of '{key}'");
+        let response = self.send(self.client.get(url), &what).await?;
+        if !response.status().is_success() {
+            return Err(self.status_error(&what, response).await);
+        }
+        let stream = response
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
+        let mut reader = StreamReader::new(stream);
+        let mut hasher = Sha256Hasher::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .await
+                .map_err(|e| self.error(&what, e))?;
+            if n == 0 {
+                return Ok(hasher.finish_hex());
+            }
+            hasher.update(&buffer[..n]);
+        }
     }
 
     fn key_of(&self, relative_path: &str) -> String {
@@ -283,6 +347,93 @@ impl Source for S3Source {
             .map_err(|e| std::io::Error::other(e.without_url()));
         Ok(Box::new(StreamReader::new(stream)))
     }
+
+    async fn move_to(&self, relative_path: &str, target: &MoveTarget) -> Result<(), SourceError> {
+        let MoveTarget::Bucket { bucket, prefix } = target else {
+            return Err(SourceError::new(format!(
+                "cannot move {relative_path}: an S3 Source moves to a bucket prefix"
+            )));
+        };
+        let to_bucket = match bucket {
+            None => self.bucket.clone(),
+            Some(name) => Bucket::new(
+                self.endpoint.clone(),
+                self.style,
+                name.clone(),
+                self.bucket.region().to_owned(),
+            )
+            .map_err(|e| SourceError::new(format!("cannot address the bucket '{name}': {e:?}")))?,
+        };
+        let from = self.key_of(relative_path);
+        let to = format!("{prefix}{relative_path}");
+        let what = format!("move of '{from}' to '{}/{to}'", to_bucket.name());
+
+        let (size, etag) = self
+            .head(&self.bucket, &from)
+            .await?
+            .ok_or_else(|| self.error(&what, "the object is gone"))?;
+        if self.head(&to_bucket, &to).await?.is_some() {
+            return Err(self.error(&what, "the target exists"));
+        }
+
+        let copy_source = format!("/{}/{}", self.bucket.name(), encode_key(&from));
+        let mut copy = to_bucket.put_object(Some(&self.credentials), &to);
+        copy.headers_mut()
+            .insert("x-amz-copy-source", copy_source.clone());
+        copy.headers_mut()
+            .insert("x-amz-copy-source-if-match", etag.clone());
+        let url = copy.sign(SIGNATURE_LIFETIME);
+        let request = self
+            .client
+            .put(url)
+            .header("x-amz-copy-source", copy_source)
+            .header("x-amz-copy-source-if-match", etag.clone())
+            .header("content-length", "0");
+        let response = self.send(request, &what).await?;
+        if !response.status().is_success() {
+            return Err(self.status_error(&what, response).await);
+        }
+        // A copy can fail after its 200 status: the body says so.
+        let body = response.text().await.unwrap_or_default();
+        if body.contains("<Error>") {
+            let code = xml_value(&body, "Code").unwrap_or("copy failed");
+            return Err(self.error(&what, code));
+        }
+
+        let checked = match self.head(&to_bucket, &to).await? {
+            Some((copied, copied_etag)) if copied == size => {
+                copied_etag == etag
+                    || self.hash_of(&to_bucket, &to).await?
+                        == self.hash_of(&self.bucket, &from).await?
+            }
+            _ => false,
+        };
+        if !checked {
+            return Err(self.error(&what, "the copy does not match the original; kept both"));
+        }
+
+        let url = self
+            .bucket
+            .delete_object(Some(&self.credentials), &from)
+            .sign(SIGNATURE_LIFETIME);
+        let response = self.send(self.client.delete(url), &what).await?;
+        if !response.status().is_success() {
+            return Err(self.status_error(&what, response).await);
+        }
+        Ok(())
+    }
+}
+
+/// Percent-encodes an object key for `x-amz-copy-source` (`/` kept).
+fn encode_key(key: &str) -> String {
+    key.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn whole_seconds(t: OffsetDateTime) -> OffsetDateTime {

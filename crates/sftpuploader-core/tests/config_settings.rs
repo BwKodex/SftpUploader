@@ -445,8 +445,8 @@ const SOURCE: &[(&str, &str, &str, &str)] = &[
     (
         "after_upload.on_success",
         "SFTPUPLOADER_SOURCE__ALPHA_DATA__AFTER_UPLOAD__ON_SUCCESS",
-        r#"{ action = "move", path = "/done" }"#,
-        r#"{ action = "move", path = "/done" }"#,
+        r#"{ action = "move", prefix = "done/" }"#,
+        r#"{ action = "move", prefix = "done/" }"#,
     ),
     (
         "after_upload.on_failure",

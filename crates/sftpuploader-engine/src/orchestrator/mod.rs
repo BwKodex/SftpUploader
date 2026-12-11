@@ -7,11 +7,13 @@
 //!   sessions (`upload.max_parallel_uploads`), with per-file retries.
 //! - [`publish`]: Verification, the rename to the final name, and the Tool
 //!   files (Manifest, Flat Manifest, In-progress Marker).
+//! - [`moves`]: the Post-upload Move and Moved Away files.
 //!
 //! With an Upload State ([`StateStore`]) a Run records itself in the Run
 //! History, prunes old history, skips files already delivered unchanged and
 //! records what it delivers. Without one every file is uploaded.
 
+mod moves;
 mod plan;
 mod publish;
 mod transfer;
@@ -579,6 +581,7 @@ impl Run {
         kind: RunKind,
     ) -> Step {
         let name = config.name.as_str();
+        let moves = self.moves(config)?;
         self.phase(Phase::Scanning, Some(name));
         let mut files = source.list().await.map_err(|e| {
             self.warn(Some(name), format!("cannot scan the Source: {e}"));
@@ -627,7 +630,7 @@ impl Run {
             .chain(packaging.archives.iter().map(|a| a.path.clone()))
             .collect();
         self.record_listing(name, &remote_dir, &present);
-        let mut nodes = Vec::new();
+        let mut nodes = Self::moved_away_nodes(&known, &present);
         let deferred = self.defer(name, &files, &packaging, &held, &known, &mut nodes, &wanted);
         let plans = self
             .verify_unchanged(
@@ -684,6 +687,12 @@ impl Run {
             ),
         });
         self.meter.add_planned(count, bytes);
+        // The plain files this Run decides on (Archive members never move).
+        let decided: Vec<String> = loose
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .filter(|p| wanted(p))
+            .collect();
 
         self.phase(Phase::Uploading, Some(name));
         let marker = self
@@ -709,6 +718,7 @@ impl Run {
         nodes.sort_by(|a, b| compare_paths(&a.path, &b.path));
 
         self.check_cancelled()?;
+        let content_failures: Vec<String> = failures.iter().map(|f| f.path.clone()).collect();
         // The Manifest never claims more than the Upload State holds.
         self.flush_state().await;
         self.phase(Phase::Manifest, Some(name));
@@ -722,6 +732,12 @@ impl Run {
         if let Some(marker) = marker {
             self.clear_in_progress(name, &marker, workers.main()).await;
         }
+        let failed: HashSet<&str> = content_failures.iter().map(String::as_str).collect();
+        let (failed, delivered): (Vec<String>, Vec<String>) = decided
+            .into_iter()
+            .partition(|p| failed.contains(p.as_str()));
+        self.move_files(name, &remote_dir, source, &moves, &delivered, &failed)
+            .await;
         Ok(())
     }
 

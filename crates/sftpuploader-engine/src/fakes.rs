@@ -20,7 +20,7 @@ use crate::remote::{
     AckedBytes, CommandOutput, PresentedHostKey, Remote, RemoteError, RemoteFileInfo, RemoteSession,
 };
 use crate::secrets::{Secret, SecretProvider};
-use crate::source::{Source, SourceError, SourceFactory, SourceFile};
+use crate::source::{MoveTarget, Source, SourceError, SourceFactory, SourceFile};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -440,6 +440,8 @@ struct SourceState {
     unreadable: HashMap<String, String>,
     changes_on_read: HashMap<String, Vec<u8>>,
     list_error: Option<String>,
+    moved: Vec<(String, MoveTarget)>,
+    failing_moves: HashMap<String, String>,
 }
 
 /// An in-memory Source. Paths are Source-relative with forward slashes.
@@ -496,6 +498,18 @@ impl FakeSource {
         lock(&self.state).list_error = Some(reason.to_string());
         self
     }
+
+    /// Moving `path` fails with `reason` (the file stays).
+    pub fn fail_moves(&self, path: &str, reason: &str) {
+        lock(&self.state)
+            .failing_moves
+            .insert(path.to_string(), reason.to_string());
+    }
+
+    /// Every Post-upload Move so far, in order: the path and its target.
+    pub fn moved(&self) -> Vec<(String, MoveTarget)> {
+        lock(&self.state).moved.clone()
+    }
 }
 
 fn fake_file(path: &str, bytes: &[u8], modified: OffsetDateTime) -> SourceFile {
@@ -546,6 +560,20 @@ impl Source for FakeSource {
             .get(relative_path)
             .ok_or_else(|| SourceError::new(format!("no such file: {relative_path}")))?;
         Ok(Box::new(Cursor::new(bytes.clone())))
+    }
+
+    async fn move_to(&self, relative_path: &str, target: &MoveTarget) -> Result<(), SourceError> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = state.failing_moves.get(relative_path) {
+            return Err(SourceError::new(reason.clone()));
+        }
+        if state.files.remove(relative_path).is_none() {
+            return Err(SourceError::new(format!("no such file: {relative_path}")));
+        }
+        state
+            .moved
+            .push((relative_path.to_string(), target.clone()));
+        Ok(())
     }
 }
 

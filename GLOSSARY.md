@@ -101,7 +101,7 @@ The reason a file is Skipped because it was modified more recently than the conf
 _Avoid_: Locked file, in-use file
 
 **Post-upload Move**:
-An opt-in step that moves a Source's files out of the Source once their final outcome is known: to one location after success and another after failure, so a recurring Run finds only new data. Never overwrites, and never removes a file before its copy is checked.
+An opt-in step that moves a Source's files out of the Source once their final outcome is known: to one location after success and another after failure, so a recurring Run finds only new data. Never overwrites, and never removes a file before its copy is checked. Plain files only: Archive members stay, because the Archive is rebuilt from them on every Run.
 _Avoid_: Cleanup, archive-after-upload, delete after upload
 
 **Moved Away**:

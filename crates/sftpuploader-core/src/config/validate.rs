@@ -9,7 +9,10 @@ use serde::Serialize;
 use toml::{Table, Value};
 
 use super::settings::{Field, Kind, SETTINGS, SOURCE_SETTINGS, Setting};
-use super::{AuthMethod, Config, RuleKind, SCHEMA_VERSION, SourceType};
+use super::{
+    AfterUploadAction, AfterUploadKind, AuthMethod, Config, RuleKind, SCHEMA_VERSION, SourceConfig,
+    SourceType,
+};
 
 /// How bad a [`Problem`] is. Errors stop a Run (exit 2); warnings do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -429,6 +432,76 @@ fn check_fields(table: &Table, fields: &[Field], path: &str, out: &mut Vec<Probl
 }
 
 /// Checks of the merged result that need more than one key.
+/// A Post-upload Move target: a `path` for a Directory Source, a `prefix`
+/// (and optionally another `bucket`) for an S3 Source, never inside the
+/// Source itself (moved files would be listed again).
+fn check_move(
+    source: &SourceConfig,
+    path: &str,
+    action: &AfterUploadAction,
+    out: &mut Vec<Problem>,
+) {
+    if action.action != AfterUploadKind::Move {
+        return;
+    }
+    let mut error = |key: &str, message: &str| {
+        out.push(Problem::error(format!("{path}.{key}"), message));
+    };
+    match source.source_type {
+        SourceType::Directory => {
+            if action.bucket.is_some() || action.prefix.is_some() {
+                let key = if action.bucket.is_some() {
+                    "bucket"
+                } else {
+                    "prefix"
+                };
+                error(
+                    key,
+                    "a `directory` Source moves to a `path`; remove this key",
+                );
+            }
+            match action.path.as_deref().filter(|p| !p.is_empty()) {
+                None => error("path", "a move needs a target `path`"),
+                Some(target) => {
+                    if let Some(directory) = &source.directory
+                        && std::path::Path::new(target).starts_with(directory)
+                    {
+                        error(
+                            "path",
+                            "the target is inside the Source; moved files would be listed again",
+                        );
+                    }
+                }
+            }
+        }
+        SourceType::S3 => {
+            if action.path.is_some() {
+                error(
+                    "path",
+                    "an `s3` Source moves to a `prefix`; remove this key",
+                );
+            }
+            match action.prefix.as_deref().map(|p| p.trim_start_matches('/')) {
+                None | Some("") => error("prefix", "a move needs a target `prefix`"),
+                Some(target) => {
+                    let same_bucket = action.bucket.is_none() || action.bucket == source.bucket;
+                    let own = source
+                        .prefix
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim_start_matches('/');
+                    if same_bucket && target.starts_with(own) {
+                        error(
+                            "prefix",
+                            "the target is inside the Source; moved files would be listed again",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn check_merged(config: &Config, out: &mut Vec<Problem>) {
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for (index, source) in config.source.iter().enumerate() {
@@ -463,6 +536,12 @@ pub(crate) fn check_merged(config: &Config, out: &mut Vec<Problem>) {
                 "an `s3` Source needs a `bucket`",
             )),
             _ => {}
+        }
+        for (when, action) in [
+            ("on_success", &source.after_upload.on_success),
+            ("on_failure", &source.after_upload.on_failure),
+        ] {
+            check_move(source, &format!("{path}.after_upload.{when}"), action, out);
         }
         for (i, rule) in source.rules.iter().enumerate() {
             if rule.kind == RuleKind::Archive && rule.name.as_deref().unwrap_or("").is_empty() {
