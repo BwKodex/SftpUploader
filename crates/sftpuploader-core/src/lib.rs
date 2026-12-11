@@ -1,5 +1,6 @@
 //! Pure logic for SftpUploader: no network, no database.
 
+pub mod archive;
 pub mod config;
 pub mod hash;
 pub mod manifest;

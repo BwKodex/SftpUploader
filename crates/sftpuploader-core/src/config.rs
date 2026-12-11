@@ -20,6 +20,8 @@ pub struct Config {
     pub source: Vec<SourceConfig>,
     #[serde(default)]
     pub manifest: ManifestConfig,
+    #[serde(default)]
+    pub archive: ArchiveConfig,
 }
 
 /// `[sftp]`: the Destination.
@@ -101,9 +103,54 @@ impl Default for ManifestConfig {
     }
 }
 
+/// `[archive]`: Archive building and the legacy `archive.rules`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArchiveConfig {
+    /// Where Archives are built; a Run uses its own subfolder and removes
+    /// it at the end. Default: a folder in the system temporary directory.
+    pub staging_path: Option<PathBuf>,
+    /// Legacy Archive rules, first match wins (see [`crate::archive`]).
+    pub rules: Vec<LegacyArchiveRule>,
+}
+
+/// One `[[archive.rules]]` entry (the .NET rule shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyArchiveRule {
+    pub name: String,
+    /// Case-insensitive regex searched in the Source-relative path.
+    pub pattern: String,
+    pub grouping: ArchiveGrouping,
+    /// Template with `{rule}`, `{dir}` and `{date}`.
+    #[serde(default = "default_archive_name")]
+    pub archive_name: String,
+    /// Groups with fewer files stay individual files.
+    #[serde(default = "one")]
+    pub min_files: u32,
+}
+
+fn default_archive_name() -> String {
+    "{rule}-{dir}.zip".into()
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// `archive.rules[].grouping`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveGrouping {
+    /// One Archive per rule and directory; entry names relative to it.
+    PerDirectory,
+    /// One Archive per rule; entry names are full Source-relative paths.
+    PerRule,
+}
+
 /// A configuration file that cannot be read as a [`Config`].
 #[derive(Debug)]
-pub struct ConfigError(String);
+pub struct ConfigError(pub(crate) String);
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
