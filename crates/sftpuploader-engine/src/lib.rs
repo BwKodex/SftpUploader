@@ -13,6 +13,7 @@ mod orchestrator;
 pub mod remote;
 mod run;
 pub mod secrets;
+pub mod sftp;
 pub mod source;
 pub mod state;
 

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use sftpuploader_core::config::{ConfigInputs, FlagSetting};
 use sftpuploader_engine::EngineDeps;
 use sftpuploader_engine::clock::SystemClock;
-use sftpuploader_engine::fakes::FakeRemote;
 use sftpuploader_engine::secrets::EnvSecrets;
+use sftpuploader_engine::sftp::SftpRemote;
 use sftpuploader_engine::source::DefaultSourceFactory;
 use sftpuploader_engine::state::default_data_dir;
 
@@ -131,10 +131,8 @@ fn headless(inputs: &ConfigInputs, data_dir: Option<PathBuf>) -> ExitCode {
             }
         }
     };
-    // No SFTP adapter yet (ticket #27): Runs go to an in-memory stand-in.
-    eprintln!("warning: no SFTP adapter yet; uploading to an in-memory stand-in remote");
     let deps = EngineDeps {
-        remote: Arc::new(FakeRemote::new()),
+        remote: Arc::new(SftpRemote::new()),
         sources: Arc::new(DefaultSourceFactory),
         clock: Arc::new(SystemClock),
         secrets: Arc::new(EnvSecrets),
