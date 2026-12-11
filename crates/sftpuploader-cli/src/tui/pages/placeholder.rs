@@ -1,13 +1,14 @@
 //! A page that is not built yet: its tab exists so the tab bar and keys are
-//! complete. Replaced by the History, Settings and Help pages.
+//! complete. Replaced by the Settings page.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::widgets::Paragraph;
 
-use super::{Page, PageId};
+use super::{Page, PageId, Tip};
 use crate::tui::Context;
+use crate::tui::help;
 
 pub struct Placeholder(pub PageId);
 
@@ -28,5 +29,9 @@ impl Page for Placeholder {
 
     fn handle_key(&mut self, _key: KeyEvent, _ctx: &mut Context) -> bool {
         false
+    }
+
+    fn tip(&self, _ctx: &Context) -> Tip {
+        help::tip(help::TIP_SETTINGS)
     }
 }

@@ -34,6 +34,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "macOS": { "signingIdentity": "-" }
+    "category": "Utility",
+    "shortDescription": "Upload checked files and Archives to an SFTP server",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "macOS": { "signingIdentity": "-" },
+    "windows": {
+      "nsis": { "installMode": "both" }
+    }
   }
 }

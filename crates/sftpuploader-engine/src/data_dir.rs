@@ -172,7 +172,7 @@ fn read_holder(file: &mut File) -> Option<LockHolder> {
 }
 
 /// The account running this process, for the lock file and Run History.
-pub(crate) fn account_name() -> String {
+pub fn account_name() -> String {
     ["USER", "USERNAME", "LOGNAME"]
         .iter()
         .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))

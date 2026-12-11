@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SftpUploader third-party licences</title>
+<style>
+  body { font-family: sans-serif; max-width: 60em; margin: 2em auto; padding: 0 1em; }
+  pre { white-space: pre-wrap; background: #f4f4f4; padding: 1em; }
+  li { margin: 0.2em 0; }
+</style>
+</head>
+<body>
+<h1>Third-party licences</h1>
+<p>SftpUploader is MIT licensed. It includes the following third-party software.</p>
+
+<h2>Rust crates</h2>
+<ul>
+{{#each overview}}
+  <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+{{/each}}
+</ul>
+{{#each licenses}}
+<h3 id="{{id}}">{{name}}</h3>
+<p>Used by:</p>
+<ul>
+{{#each used_by}}
+  <li>{{crate.name}} {{crate.version}}</li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+<!-- npm packages -->
+</body>
+</html>

@@ -1,0 +1,390 @@
+name: Release
+
+# A version tag `vYYYY.M.MICRO` builds every artifact on its own runner, runs
+# the release-time scale and 4 GiB tests and the dependency audit, makes
+# SHA256SUMS, the third-party licence file, a CycloneDX SBOM and build
+# attestations, and creates a DRAFT GitHub Release that a human publishes
+# after docs/release-checklist.md (docs/spec/delivery.md, Build and release).
+#
+# A manual run (workflow_dispatch) builds and tests the same way and keeps
+# the files as workflow artifacts, without attestations or a release.
+
+on:
+  push:
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  # The tag names the workspace version, and the CLI, app and Manifest
+  # versions agree with it (crates/sftpuploader-cli/tests/version.rs).
+  version:
+    name: Version check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: Tag equals the workspace version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: bash scripts/check-release-version.sh "$GITHUB_REF"
+      - name: CLI, app and Manifest versions agree
+        run: cargo test --locked -p sftpuploader-cli --test version
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check
+
+  # Release-time tiers: the default tier, the container tier and the scale
+  # tier together, which includes the 4 GiB proofs (Zip64 Archive and the
+  # streamed 4 GiB hash against the container server).
+  release-tests:
+    name: Scale and 4 GiB tests (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-tests
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Pull the test server images
+        run: |
+          for fixture in sftp_server s3_server; do
+            docker pull "$(grep -oE '[a-z0-9./_-]+@sha256:[0-9a-f]{64}' "crates/sftpuploader-engine/tests/support/$fixture.rs" | head -n1)"
+          done
+      - name: All tiers (default, container, scale)
+        run: cargo nextest run --locked --features container-tests,scale-tests
+
+  # Rust crates (cargo-about) plus the npm packages the app ships.
+  licenses:
+    name: Third-party licence file
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: gui/.nvmrc
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install front-end dependencies
+        working-directory: gui
+        run: npm ci
+      - run: bash scripts/third-party-licenses.sh dist/THIRD-PARTY-LICENSES.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: licenses
+          path: dist/THIRD-PARTY-LICENSES.html
+          if-no-files-found: error
+
+  sbom:
+    name: CycloneDX SBOM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      # Syft reads Cargo.lock and gui/package-lock.json.
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/sftpuploader.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: dist/sftpuploader.cdx.json
+          if-no-files-found: error
+
+  # The CLI/TUI binary: static musl on Linux through cargo-zigbuild (bundled
+  # SQLite included), native on macOS and Windows. The macOS binary is
+  # ad-hoc signed. scripts/package-cli.sh adds the files listed in
+  # docs/cli-archive.txt and the licence file.
+  cli:
+    name: CLI (${{ matrix.name }})
+    needs: licenses
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            zigbuild: true
+          - name: linux-arm64
+            os: ubuntu-24.04
+            target: aarch64-unknown-linux-musl
+            zigbuild: true
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            zigbuild: false
+          - name: windows-x64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            zigbuild: false
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain and target
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+      - if: matrix.zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          # Verified locally with cargo-zigbuild for both musl targets.
+          version: 0.17.1
+      - if: matrix.zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build (zigbuild, static musl)
+        if: matrix.zigbuild
+        run: cargo zigbuild --locked --release -p sftpuploader-cli --target ${{ matrix.target }}
+      - name: Build (native)
+        if: ${{ !matrix.zigbuild }}
+        env:
+          # No Visual C++ runtime needed on the target machine.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --locked --release -p sftpuploader-cli --target ${{ matrix.target }}
+      - name: Locate the binary
+        id: bin
+        run: |
+          exe=sftpuploader
+          if [ "$RUNNER_OS" = "Windows" ]; then exe=sftpuploader.exe; fi
+          echo "path=target/${{ matrix.target }}/release/$exe" >> "$GITHUB_OUTPUT"
+      - name: Statically linked
+        if: runner.os == 'Linux'
+        run: |
+          info="$(file "${{ steps.bin.outputs.path }}")"
+          echo "$info"
+          grep -Eq 'statically linked|static-pie linked' <<<"$info"
+      - name: Ad-hoc sign (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - "${{ steps.bin.outputs.path }}"
+          codesign --verify --strict --verbose=2 "${{ steps.bin.outputs.path }}"
+          grep -q 'Signature=adhoc' <<<"$(codesign -dv "${{ steps.bin.outputs.path }}" 2>&1)"
+      # Windows signing hook: unsigned for now (SmartScreen note in
+      # docs/first-launch.md). Set the WINDOWS_SIGN_COMMAND secret to a
+      # command taking the file path as its last argument to sign.
+      - name: Sign (Windows, when configured)
+        if: runner.os == 'Windows'
+        env:
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: |
+          if [ -n "$WINDOWS_SIGN_COMMAND" ]; then
+            eval "$WINDOWS_SIGN_COMMAND \"${{ steps.bin.outputs.path }}\""
+          else
+            echo "no WINDOWS_SIGN_COMMAND: the binary stays unsigned"
+          fi
+      - name: Runs and reports the workspace version
+        if: matrix.name != 'linux-arm64'
+        run: |
+          test "$("${{ steps.bin.outputs.path }}" --version | tr -d '\r')" = "$(bash scripts/workspace-version.sh)"
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
+          path: extras
+      - name: Package
+        run: bash scripts/package-cli.sh "${{ steps.bin.outputs.path }}" ${{ matrix.name }} dist extras/THIRD-PARTY-LICENSES.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The desktop app, built natively on each OS: NSIS installer (per user by
+  # default), macOS arm64 .dmg (app ad-hoc signed through
+  # bundle.macOS.signingIdentity "-"), AppImage and .deb (on the older
+  # Ubuntu so the glibc requirement stays low). Icons come from assets/icon.
+  gui:
+    name: GUI (${{ matrix.name }})
+    needs: licenses
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-2022
+            bundles: nsis
+            outputs: target/release/bundle/nsis/*.exe
+          - name: macos-arm64
+            os: macos-15
+            # `app` too: with dmg alone Tauri deletes the .app afterwards,
+            # and the next step checks its signature.
+            bundles: app,dmg
+            outputs: target/release/bundle/dmg/*.dmg
+          - name: linux-x64
+            os: ubuntu-22.04
+            bundles: appimage,deb
+            outputs: |
+              target/release/bundle/appimage/*.AppImage
+              target/release/bundle/deb/*.deb
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # linuxdeploy is itself an AppImage; runners have no FUSE.
+      APPIMAGE_EXTRACT_AND_RUN: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf file
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-release
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: gui/.nvmrc
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install front-end dependencies
+        working-directory: gui
+        run: npm ci
+      - name: Application icons from assets/icon
+        working-directory: gui
+        run: npm run icons
+      # Bundled as a resource by src-tauri/tauri.release.conf.json.
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
+          path: target/release-extras
+      - name: Windows signing hook (when configured)
+        if: runner.os == 'Windows'
+        env:
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: |
+          if [ -n "$WINDOWS_SIGN_COMMAND" ]; then
+            jq -n --arg cmd "$WINDOWS_SIGN_COMMAND %1" \
+              '{bundle: {windows: {signCommand: $cmd}}}' > src-tauri/tauri.sign.conf.json
+          else
+            echo "no WINDOWS_SIGN_COMMAND: the installer stays unsigned"
+          fi
+      - name: Build and bundle
+        working-directory: src-tauri
+        # beforeBuildCommand builds the front end. The Tauri CLI must run
+        # from src-tauri (it does not find tauri.conf.json from gui/).
+        run: |
+          args=(--ci --bundles "${{ matrix.bundles }}" --config tauri.release.conf.json)
+          if [ -f tauri.sign.conf.json ]; then args+=(--config tauri.sign.conf.json); fi
+          ../gui/node_modules/.bin/tauri build "${args[@]}"
+      - name: App is ad-hoc signed (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          app=target/release/bundle/macos/SftpUploader.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          grep -q 'Signature=adhoc' <<<"$(codesign -dv "$app" 2>&1)"
+      - name: Launch smoke test of the release build
+        run: |
+          app=target/release/sftpuploader-app
+          case "$RUNNER_OS" in
+            Windows) "$app.exe" --smoke-test ;;
+            Linux) sudo apt-get install -y xvfb && xvfb-run -a "$app" --smoke-test ;;
+            macOS) "$app" --smoke-test ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-${{ matrix.name }}
+          path: ${{ matrix.outputs }}
+          if-no-files-found: error
+
+  # Collects everything, writes SHA256SUMS and, for a tag, attests every
+  # file and creates the draft release (never published here).
+  release:
+    name: Draft release
+    needs: [version, audit, release-tests, licenses, sbom, cli, gui]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+      - name: Build attestations
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*
+      - name: Create the draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag \
+            --title "SftpUploader ${TAG#v}" \
+            --notes "Draft: publish after docs/release-checklist.md is signed off. Paste the CHANGELOG.md section here."

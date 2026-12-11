@@ -2,6 +2,7 @@
 //! can drive it with fakes behind the engine seams.
 
 pub mod dry_run;
+pub mod report;
 pub mod restore;
 pub mod scheduler_samples;
 pub mod secrets;
