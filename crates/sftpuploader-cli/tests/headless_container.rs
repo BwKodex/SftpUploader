@@ -45,6 +45,13 @@ fn a_headless_run_uploads_to_the_server_and_exits_0() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l == "key exchange: mlkem768x25519-sha256 (post-quantum hybrid)"),
+        "the negotiated key exchange is logged: {stderr}"
+    );
     assert_eq!(
         server.files_under("/upload"),
         [

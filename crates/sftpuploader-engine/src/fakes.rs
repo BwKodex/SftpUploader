@@ -44,6 +44,7 @@ struct RemoteState {
     delay: Duration,
     connections: usize,
     destinations: Vec<SftpConfig>,
+    kex: Option<String>,
 }
 
 /// An in-memory SFTP server.
@@ -76,6 +77,7 @@ impl FakeRemote {
                 delay: Duration::ZERO,
                 connections: 0,
                 destinations: Vec::new(),
+                kex: None,
             })),
         }
     }
@@ -91,6 +93,12 @@ impl FakeRemote {
     /// Every `connect` fails with `reason`.
     pub fn refuse_connections(&self, reason: &str) {
         lock(&self.state).refuse = Some(reason.to_string());
+    }
+
+    /// Sessions report `algorithm` as their negotiated key exchange (by
+    /// default they report none).
+    pub fn negotiate_kex(&self, algorithm: &str) {
+        lock(&self.state).kex = Some(algorithm.to_string());
     }
 
     /// Acknowledge `chunk` bytes at a time, waiting `delay` (Tokio time)
@@ -236,6 +244,10 @@ impl RemoteSession for FakeSession {
             .remove(path)
             .map(|_| ())
             .ok_or_else(|| RemoteError::not_found(format!("no such file: {path}")))
+    }
+
+    fn key_exchange(&self) -> Option<String> {
+        lock(&self.state).kex.clone()
     }
 
     async fn stat(&mut self, path: &str) -> Result<Option<RemoteFileInfo>, RemoteError> {
