@@ -7,7 +7,10 @@ const SOURCES = ["scanner-a", "scanner-b", "exports"];
 
 export const hostKey = { trusted: false };
 export type Theme = "dark" | "light";
+export const profilesInit: C.Profile[] = [{ name: "scanner-profile", version: 3, path: "profiles/scanner.toml", sha256: "9f2c…e1", origin: "machine", usedBy: ["scanner-a", "scanner-b"], groupPattern: "", runPattern: "", maskPatterns: ["^(?<m>[A-Z]{2}\\d+)/"], compressPatterns: ["\\.(xml|csv)$"], largeFileWarnMiB: 100,
+  rules: [{ id: "p1", kind: "ignore", pattern: "(^|/)Thumbs\\.db$", origin: "machine" }, { id: "p2", kind: "archive", pattern: "\\.(tif|tiff)$", origin: "machine", name: "images" }] }];
 export interface Store {
+  profiles: C.Profile[];
   theme: Theme;
   run: { id: string; mode: C.RunMode; log: string[]; progress: C.ProgressSnapshot | null; outcome: C.RunOutcome | null;
     hostPrompt: C.RunEvent | null; plan: C.PlanSummary | null; warnings: string[] } | null;
@@ -36,6 +39,7 @@ export const plan: C.PlanSummary = {
 const lock = (key: string, value: unknown, layer: C.Layer, locked = false, why?: string): C.SettingView => ({ key, value, layer, locked, lockedReason: why, machineValue: layer === "machine" ? value : undefined });
 
 let store: Store = {
+  profiles: profilesInit,
   theme: "dark",
   run: null,
   history: [
@@ -53,11 +57,11 @@ let store: Store = {
       lock("scan.min_file_age_seconds", 60, "default"), lock("report.format", "csv", "user"),
       lock("ui.theme", "system", "user"), lock("logging.level", "info", "user") ],
     sources: [
-      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine", groupPattern: "^(?<group>\\d{4})/", runPattern: "^(?<run>\\d{4}-\\d{2}-\\d{2})/", rules: [
+      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "scanner-profile", overriddenFields: [], origin: "machine", groupPattern: "^(?<group>\\d{4})/", runPattern: "^(?<run>\\d{4}-\\d{2}-\\d{2})/", rules: [
         { id: "m1", kind: "ignore", pattern: "\\.(tmp|part)$", origin: "machine" },
         { id: "m2", kind: "keep", pattern: "(^|/)index\\.xml$", origin: "machine", companion: "{dir}/IMG_*.tif" },
         { id: "m3", kind: "archive", pattern: "\\.tif$", origin: "machine", name: "images" } ] },
-      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine", rules: [], groupPattern: "", runPattern: "" },
+      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "scanner-profile", overriddenFields: [], origin: "machine", rules: [], groupPattern: "", runPattern: "" },
       { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null, overriddenFields: [], origin: "machine", rules: [], groupPattern: "", runPattern: "" } ],
     destination: [ lock("sftp.host", "sftp.example.org", "machine"), lock("sftp.port", 22, "machine"), lock("sftp.user", "uploader", "machine"), lock("sftp.auth", "password", "machine") ],
   },
@@ -134,12 +138,22 @@ export const mock = {
   saveSettings(draft: Record<string, unknown>) {
     const ap = (s: C.SettingView) => (!s.locked && s.key in draft ? { ...s, value: draft[s.key], layer: "user" as C.Layer } : s);
     store.config = { ...store.config, settings: store.config.settings.map(ap), destination: store.config.destination.map(ap),
-      sources: store.config.sources.map((s) => { const sd = s as unknown as Record<string, unknown>; for (const k of ["rules", "groupPattern", "runPattern"]) if (`source.${s.name}.${k}` in draft) sd[k] = draft[`source.${s.name}.${k}`]; const f = ["directory", "remotePath"].filter((k) => `source.${s.name}.${k}` in draft); const o = { ...s, overriddenFields: [...new Set([...s.overriddenFields, ...f])] }; f.forEach((k) => ((o as unknown as Record<string, unknown>)[k] = draft[`source.${s.name}.${k}`])); return o; }) }; emit(); },
+      sources: store.config.sources.map((s) => { const sd = s as unknown as Record<string, unknown>; for (const k of ["rules", "groupPattern", "runPattern", "profile"]) if (`source.${s.name}.${k}` in draft) sd[k] = draft[`source.${s.name}.${k}`]; const f = ["directory", "remotePath"].filter((k) => `source.${s.name}.${k}` in draft); const o = { ...s, overriddenFields: [...new Set([...s.overriddenFields, ...f])] }; f.forEach((k) => ((o as unknown as Record<string, unknown>)[k] = draft[`source.${s.name}.${k}`])); return o; }) }; emit(); },
   testPattern(pattern: string): { ok: boolean; error?: string; matches: number; hasGroup: boolean } {
     if (/\(\?<?[=!]/.test(pattern)) return { ok: false, error: "lookahead/lookbehind is not supported (Rust regex dialect); rewrite without it", matches: 0, hasGroup: false };
     if (/\\[1-9]/.test(pattern)) return { ok: false, error: "backreferences are not supported (Rust regex dialect)", matches: 0, hasGroup: false };
     try { const re = new RegExp(pattern, "i"); const paths = SAMPLE.map((f) => f.path); return { ok: true, matches: Math.round(paths.filter((p) => re.test(p)).length / paths.length * 18432), hasGroup: /\(\?<\w+>/.test(pattern) }; }
     catch (e) { return { ok: false, error: String((e as Error).message), matches: 0, hasGroup: false }; } },
+  saveProfile(name: string, d: Record<string, unknown>) {
+    store.profiles = store.profiles.map((p) => { if (p.name !== name) return p; const g = (k: string, dv: unknown) => (`profile.${name}.${k}` in d ? d[`profile.${name}.${k}`] : dv);
+      return { ...p, rules: g("rules", p.rules) as C.Rule[], groupPattern: g("groupPattern", p.groupPattern) as string, runPattern: g("runPattern", p.runPattern) as string,
+        maskPatterns: g("maskPatterns", p.maskPatterns) as string[], compressPatterns: g("compressPatterns", p.compressPatterns) as string[], largeFileWarnMiB: Number(g("largeFileWarnMiB", p.largeFileWarnMiB)),
+        version: p.version + 1, sha256: Math.random().toString(16).slice(2, 6) + "…" + Math.random().toString(16).slice(2, 4) }; }); emit(); },
+  duplicateProfile(name: string) { const p = store.profiles.find((x) => x.name === name); if (!p) return; let n = `${name}-mine`, i = 2; while (store.profiles.some((x) => x.name === n)) n = `${name}-mine${i++}`;
+    store.profiles = [...store.profiles, { ...p, name: n, version: 1, origin: "user", path: `~/.config/sftpuploader/profiles/${n}.toml`, usedBy: [], rules: p.rules.map((r) => ({ ...r, id: "d" + r.id, origin: "user" as const })) }]; emit(); return n; },
+  newProfile() { let n = "new-profile", i = 2; while (store.profiles.some((x) => x.name === n)) n = `new-profile-${i++}`;
+    store.profiles = [...store.profiles, { name: n, version: 1, origin: "user", path: `~/.config/sftpuploader/profiles/${n}.toml`, sha256: "—", usedBy: [], rules: [], groupPattern: "", runPattern: "", maskPatterns: [], compressPatterns: [], largeFileWarnMiB: 100 }]; emit(); return n; },
+  deleteProfile(name: string) { store.profiles = store.profiles.filter((p) => !(p.name === name && p.origin === "user" && p.usedBy.length === 0)); emit(); },
   addSource(s: { name: string; directory: string; remotePath: string; policy: "upload" | "archive" }) {
     if (!s.name || store.config.sources.some((x) => x.name === s.name)) return false;
     store.config = { ...store.config, sources: [...store.config.sources, { ...s, profile: null, overriddenFields: [], origin: store.config.machineConfigWritable ? "machine" : "user", rules: [], groupPattern: "", runPattern: "" }] }; emit(); return true; },

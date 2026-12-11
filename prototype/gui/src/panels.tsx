@@ -1,6 +1,6 @@
 // PROTOTYPE shared content panels (the secondary screens). Variants decide WHERE they appear (page, tab, drawer).
 import { useState } from "react";
-import { mock, useStore, plan as lastPlan, fileRows } from "./mock";
+import { mock, useStore, getStore, plan as lastPlan, fileRows } from "./mock";
 import type * as C from "./contract";
 
 export const fmtBytes = (n: number) => (n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " GiB" : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MiB" : (n / 1024).toFixed(0) + " KiB");
@@ -123,8 +123,8 @@ const RULE_HELP = {
   keep: "Keep: matching files are uploaded as-is even under the Archive policy. An optional companion (e.g. an index file) follows its data file: it is kept only if that data file was found and is itself kept.",
   archive: "Archive: matching files are packed into zip Archives (named by the rule). Under the Archive policy, files no rule matches are packed too.",
 };
-function RulesEditor({ s, draft, setDraft, writable }: { s: C.SourceView; draft: Record<string, unknown>; setDraft: (d: Record<string, unknown>) => void; writable: boolean }) {
-  const key = (k: string) => `source.${s.name}.${k}`;
+function RulesEditor({ s, draft, setDraft, writable, prefix, title, hideOrigin }: { s: { name: string; rules: C.Rule[]; groupPattern: string; runPattern: string }; draft: Record<string, unknown>; setDraft: (d: Record<string, unknown>) => void; writable: boolean; prefix?: string; title?: string; hideOrigin?: boolean }) {
+  const key = (k: string) => `${prefix ?? `source.${s.name}`}.${k}`;
   const rules = (draft[key("rules")] as C.Rule[] | undefined) ?? s.rules;
   const set = (k: string, v: unknown) => setDraft({ ...draft, [key(k)]: v });
   const upd = (id: string, patch: Partial<C.Rule>) => set("rules", rules.map((r) => (r.id === id ? { ...r, ...patch } : r)));
@@ -132,14 +132,14 @@ function RulesEditor({ s, draft, setDraft, writable }: { s: C.SourceView; draft:
   const val = (k: "groupPattern" | "runPattern") => String(key(k) in draft ? draft[key(k)] : s[k]);
   const editable = (r: C.Rule) => r.origin === "user" || writable;
   const PatternCell = ({ pattern }: { pattern: string }) => { const t = pattern ? mock.testPattern(pattern) : null; return <span className="muted small">{t ? (t.ok ? `matches ~${t.matches.toLocaleString()} of 18,432 files` : <span className="bad">⚠ {t.error}</span>) : ""}</span>; };
-  return (<div className="card rules"><div className="row"><b>Rules for {s.name}</b><Tip text="Patterns are regular expressions on the Source-relative path (Rust dialect: no lookahead/lookbehind/backreferences). Precedence: Ignore, then Keep, then Archive, then the Source's policy. Your rules are added after the machine's rules." /><span className="muted">{writable ? "saved to Machine Config" : "your rules are saved to your overrides; machine rules are read-only"}</span></div>
+  return (<div className="card rules"><div className="row"><b>{title ?? `Rules for ${s.name}`}</b><Tip text="Patterns are regular expressions on the Source-relative path (Rust dialect: no lookahead/lookbehind/backreferences). Precedence: Ignore, then Keep, then Archive, then the Source's policy. Your rules are added after the machine's rules." /><span className="muted">{hideOrigin ? "" : writable ? "saved to Machine Config" : "your rules are saved to your overrides; machine rules are read-only"}</span></div>
     {(["ignore", "keep", "archive"] as const).map((kind) => (<div key={kind}><h3>{kind} rules <Tip text={RULE_HELP[kind]} /></h3>
       {rules.filter((r) => r.kind === kind).map((r) => (<div className="ruleline" key={r.id}>
         <input className="mono wide" placeholder="regex, e.g. \\.tmp$" value={r.pattern} disabled={!editable(r)} onChange={(e) => upd(r.id, { pattern: e.target.value })} />
         {kind === "archive" && <input placeholder="rule name" value={r.name ?? ""} disabled={!editable(r)} onChange={(e) => upd(r.id, { name: e.target.value })} />}
         {kind === "keep" && <input className="mono" placeholder="companion of data file (optional)" value={r.companion ?? ""} disabled={!editable(r)} onChange={(e) => upd(r.id, { companion: e.target.value })} />}
-        <Badge kind={r.origin === "user" ? "warn" : undefined}>{r.origin === "user" ? "yours" : "machine"}</Badge>
-        {r.origin === "user" && <button onClick={() => set("rules", rules.filter((x) => x.id !== r.id))}>Remove</button>}<PatternCell pattern={r.pattern} /></div>))}
+        {!hideOrigin && <Badge kind={r.origin === "user" ? "warn" : undefined}>{r.origin === "user" ? "yours" : "machine"}</Badge>}
+        {(r.origin === "user" || hideOrigin) && <button onClick={() => set("rules", rules.filter((x) => x.id !== r.id))}>Remove</button>}<PatternCell pattern={r.pattern} /></div>))}
       <button onClick={() => add(kind)}>+ Add {kind} rule</button></div>))}
     <h3>Grouping <Tip text="Optional. A group pattern with a named capture (?<group>…) splits files into one Archive per group; a run pattern with (?<run>…) separates runs. A file with no single group value goes to the run-level Archive." /></h3>
     <div className="grid2"><label>Group pattern</label><span><input className="mono wide" value={val("groupPattern")} placeholder="^(?<group>…)/" onChange={(e) => set("groupPattern", e.target.value)} /> <PatternCell pattern={val("groupPattern")} /></span>
@@ -148,26 +148,53 @@ function RulesEditor({ s, draft, setDraft, writable }: { s: C.SourceView; draft:
 
 /** Read-only rules summary (Upload page). */
 export function RulesView({ s, onEdit }: { s: C.SourceView; onEdit?: () => void }) {
+  const prof = useStore((st) => st.profiles.find((x) => x.name === s.profile));
+  const all = [...(prof?.rules.map((r) => ({ ...r, fromProfile: true })) ?? []), ...s.rules.map((r) => ({ ...r, fromProfile: false }))];
   const order = ["ignore", "keep", "archive"] as const;
   return (<div className="rulesview">
-    <div className="muted small">Order of effect: Ignore → Keep → Archive → policy ({s.policy === "upload" ? "upload as-is" : "archive"}){s.profile ? ` · profile ${s.profile}` : ""}</div>
-    {s.rules.length === 0 && <div className="muted small">No rules: {s.policy === "upload" ? "every file is uploaded as-is." : "every file is packed into Archives."}</div>}
-    {order.flatMap((k) => s.rules.filter((r) => r.kind === k).map((r) => (
-      <div key={r.id} className="small"><Badge kind={k === "ignore" ? "bad" : k === "keep" ? "good" : "warn"}>{k}</Badge> <span className="mono">{r.pattern}</span>{r.name && <span className="muted"> → {r.name}</span>}{r.companion && <span className="muted"> + companion {r.companion}</span>}{r.origin === "user" && <> <Badge kind="warn">yours</Badge></>}</div>)))}
+    <div className="muted small">Order of effect: Ignore → Keep → Archive → policy ({s.policy === "upload" ? "upload as-is" : "archive"}){prof ? ` · profile ${prof.name} v${prof.version}` : ""}</div>
+    {all.length === 0 && <div className="muted small">No rules: {s.policy === "upload" ? "every file is uploaded as-is." : "every file is packed into Archives."}</div>}
+    {order.flatMap((k) => all.filter((r) => r.kind === k).map((r) => (
+      <div key={r.id} className="small"><Badge kind={k === "ignore" ? "bad" : k === "keep" ? "good" : "warn"}>{k}</Badge> <span className="mono">{r.pattern}</span>{r.name && <span className="muted"> → {r.name}</span>}{r.companion && <span className="muted"> + companion {r.companion}</span>}{r.fromProfile ? <> <Badge>profile</Badge></> : r.origin === "user" && <> <Badge kind="warn">yours</Badge></>}</div>)))}
     {s.groupPattern && <div className="small"><Badge>group</Badge> <span className="mono">{s.groupPattern}</span></div>}
     {s.runPattern && <div className="small"><Badge>run</Badge> <span className="mono">{s.runPattern}</span></div>}
     {onEdit && <a className="small" onClick={onEdit}>Edit rules in Settings →</a>}</div>);
 }
 
+function ListEditor({ label, tip, value, onChange, disabled }: { label: string; tip: string; value: string[]; onChange: (v: string[]) => void; disabled: boolean }) {
+  return (<><label>{label} <Tip text={tip} /></label><textarea className="mono" rows={Math.max(2, value.length + 1)} disabled={disabled} placeholder="one regex per line" value={value.join("\n")} onChange={(e) => onChange(e.target.value.split("\n"))} /></>);
+}
+function ProfilesSection({ draft, setDraft, writable }: { draft: Record<string, unknown>; setDraft: (d: Record<string, unknown>) => void; writable: boolean }) {
+  const profiles = useStore((s) => s.profiles); const [sel, setSel] = useState<string | null>(null);
+  const p = profiles.find((x) => x.name === sel); const pre = p ? `profile.${p.name}` : ""; const canEdit = !!p && (p.origin === "user" || writable);
+  const g = <T,>(k: string, dv: T): T => (p && `${pre}.${k}` in draft ? (draft[`${pre}.${k}`] as T) : dv);
+  return (<div><h3>Packaging profiles <Tip text="A profile is a shared, versioned file of patterns only (rules, grouping, masking, compression, large-file threshold). Several Sources can use one profile; a Source's own rules are added after the profile's. The profile's name, version and SHA-256 are recorded in each Manifest. Profiles never contain real identifiers." /></h3>
+    <table><thead><tr><th>Name</th><th>Version</th><th>File</th><th>Used by</th><th></th></tr></thead><tbody>{profiles.map((x) => (
+      <tr key={x.name} className={sel === x.name ? "sel" : ""} onClick={() => setSel(sel === x.name ? null : x.name)}><td><b>{x.name}</b> <Badge kind={x.origin === "user" ? "warn" : undefined}>{x.origin === "user" ? "yours" : "machine"}</Badge></td><td>v{x.version}</td><td className="mono">{x.path}<div className="muted small">sha256 {x.sha256}</div></td><td>{x.usedBy.join(", ") || <span className="muted">unused</span>}</td>
+        <td><button onClick={(e) => { e.stopPropagation(); setSel(x.name); }}>{x.origin === "user" || writable ? "Edit" : "View"}</button></td></tr>))}</tbody></table>
+    <div className="row"><button onClick={() => setSel(mock.newProfile() ?? null)}>+ New profile</button><button onClick={() => alert("import_profile(path): validates schema and regex dialect, shows problems before accepting")}>Import…</button><span className="muted small">Profiles you create or import live in your own config folder.</span></div>
+    {p && (<div className="card"><div className="row"><b>{p.name}</b><Badge>v{p.version} → v{p.version + 1} on save</Badge><div className="grow" />
+      {!canEdit && <><span className="muted small">Read-only: machine profile and Machine Config is not writable for you.</span><button className="primary" onClick={() => setSel(mock.duplicateProfile(p.name) ?? null)}>Duplicate to edit</button></>}
+      <button onClick={() => alert("export_profile(name, path) → .toml")}>Export…</button>
+      {p.origin === "user" && <button className="danger" disabled={p.usedBy.length > 0} title={p.usedBy.length ? "In use by a Source" : ""} onClick={() => { mock.deleteProfile(p.name); setSel(null); }}>Delete</button>}</div>
+      <RulesEditor s={{ name: p.name, rules: p.rules, groupPattern: p.groupPattern, runPattern: p.runPattern }} draft={draft} setDraft={setDraft} writable={canEdit} prefix={pre} title="Profile rules and grouping" hideOrigin />
+      <div className="grid2" style={{ marginTop: 10 }}>
+        <ListEditor label="Mask patterns" tip="Used only for the exportable Plan Summary: parts of a path matching these patterns are replaced by tokens so no real identifiers leave the machine." value={g("maskPatterns", p.maskPatterns)} disabled={!canEdit} onChange={(v) => setDraft({ ...draft, [`${pre}.maskPatterns`]: v })} />
+        <ListEditor label="Compress patterns" tip="Files matching these patterns are stored deflate-compressed inside Archives. By default members are stored uncompressed." value={g("compressPatterns", p.compressPatterns)} disabled={!canEdit} onChange={(v) => setDraft({ ...draft, [`${pre}.compressPatterns`]: v })} />
+        <label>Large-file warning (MiB) <Tip text="A Dry Run warns about files at or above this size. Default 100." /></label><input type="number" disabled={!canEdit} value={g("largeFileWarnMiB", p.largeFileWarnMiB)} onChange={(e) => setDraft({ ...draft, [`${pre}.largeFileWarnMiB`]: e.target.value })} /></div>
+      <div className="muted small">Used by: {p.usedBy.join(", ") || "no Source"}. Saved with the Save button above; saving bumps the version and recomputes the SHA-256.</div></div>)}</div>);
+}
+
 export function SettingsPanel() {
   const cfg = useStore((s) => s.config); const secrets = useStore((s) => s.secrets); const problems = useStore((s) => s.problems);
   const [secretEdit, setSecretEdit] = useState<string | null>(null);
+  const profilesList = useStore((s) => s.profiles);
   const [rulesFor, setRulesFor] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>({}); const dirty = Object.keys(draft).length > 0;
   return (
     <div>
       <div className="row savebar"><h2 style={{ margin: 0 }}>Settings</h2><div className="grow" />{dirty && <span className="muted">{Object.keys(draft).length} unsaved change(s)</span>}
-        <button disabled={!dirty} onClick={() => setDraft({})}>Discard</button><button className="primary" disabled={!dirty} onClick={() => { mock.saveSettings(draft); setDraft({}); }}>Save</button></div>
+        <button disabled={!dirty} onClick={() => setDraft({})}>Discard</button><button className="primary" disabled={!dirty} onClick={() => { mock.saveSettings(draft); getStore().profiles.forEach((x) => { if (Object.keys(draft).some((k) => k.startsWith(`profile.${x.name}.`))) mock.saveProfile(x.name, draft); }); setDraft({}); }}>Save</button></div>
       <div className="note">Machine Config <span className="mono">{cfg.machineConfigPath}</span> is <b>{cfg.machineConfigWritable ? "writable" : "read-only for this account"}</b>.{!cfg.machineConfigWritable && <> Changes to Destination and Sources are saved as <b>your overrides</b> in <span className="mono">{cfg.userOverridesPath}</span>; they apply only to you and can be reverted.</>}</div>
       <h3>Destination <Badge>Machine Config · editable</Badge></h3>
       <div className="grid">{cfg.destination.map((d) => <Setting key={d.key} s={d} editable draft={draft} setDraft={setDraft} />)}</div>
@@ -175,9 +202,10 @@ export function SettingsPanel() {
       <table><tbody>{cfg.sources.map((s) => { const f = (k: "directory" | "remotePath") => `source.${s.name}.${k}`; return (<tr key={s.name}><td><b>{s.name}</b></td>
         <td><input className="mono" value={String(f("directory") in draft ? draft[f("directory")] : s.directory)} onChange={(e) => setDraft({ ...draft, [f("directory")]: e.target.value })} /></td>
         <td><input className="mono" value={String(f("remotePath") in draft ? draft[f("remotePath")] : s.remotePath)} onChange={(e) => setDraft({ ...draft, [f("remotePath")]: e.target.value })} /></td>
-        <td><Badge>{s.policy === "upload" ? "upload as-is" : "archive"}</Badge> <Tip text={POLICY_HELP[s.policy]} /></td><td><button className={rulesFor === s.name ? "on" : ""} onClick={() => setRulesFor(rulesFor === s.name ? null : s.name)}>Rules ({(((draft[`source.${s.name}.rules`] as C.Rule[] | undefined) ?? s.rules).length)})</button></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
+        <td><Badge>{s.policy === "upload" ? "upload as-is" : "archive"}</Badge> <Tip text={POLICY_HELP[s.policy]} /></td><td><select value={String(`source.${s.name}.profile` in draft ? draft[`source.${s.name}.profile`] : s.profile ?? "")} onChange={(e) => setDraft({ ...draft, [`source.${s.name}.profile`]: e.target.value || null })}><option value="">no profile</option>{profilesList.map((x) => <option key={x.name} value={x.name}>{x.name} v{x.version}</option>)}</select></td><td><button className={rulesFor === s.name ? "on" : ""} onClick={() => setRulesFor(rulesFor === s.name ? null : s.name)}>Rules ({(((draft[`source.${s.name}.rules`] as C.Rule[] | undefined) ?? s.rules).length)})</button></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
       {cfg.sources.filter((s) => s.name === rulesFor).map((s) => <RulesEditor key={s.name} s={s} draft={draft} setDraft={setDraft} writable={cfg.machineConfigWritable} />)}
       <AddSource writable={cfg.machineConfigWritable} />
+      <ProfilesSection draft={draft} setDraft={setDraft} writable={cfg.machineConfigWritable} />
       <h3>Your settings</h3>
       <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable draft={draft} setDraft={setDraft} />)}</div>
       <h3>Secrets <Badge>names only — values never shown</Badge></h3>
