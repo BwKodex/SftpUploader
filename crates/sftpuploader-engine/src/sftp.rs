@@ -3,8 +3,9 @@
 //!
 //! - Host keys are pinned by `sftp.host_key_fingerprint` (`SHA256:<base64>`
 //!   or the legacy `MD5:aa:bb:...`) and checked during key exchange, before
-//!   any credential is sent. Without a pin the connection is refused and the
-//!   error names the fingerprint the server presented.
+//!   any credential is sent. Without a pin the connection is refused with
+//!   [`RemoteErrorKind::UnknownHostKey`] carrying the presented key (the
+//!   engine may ask the user and connect again with it pinned).
 //! - Key exchange follows `sftp.key_exchange`: `prefer` offers the hybrid
 //!   post-quantum exchanges first with classical fallbacks, `require` offers
 //!   only hybrids (and also refuses a classical result in the key-exchange
@@ -41,8 +42,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::remote::{
-    AckedBytes, CommandOutput, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
-    is_post_quantum_kex,
+    AckedBytes, CommandOutput, PresentedHostKey, Remote, RemoteError, RemoteErrorKind,
+    RemoteFileInfo, RemoteSession, is_post_quantum_kex,
 };
 use crate::secrets::{Secret, SecretProvider, names};
 pub use crate::sftp_keys::decode_private_key;
@@ -147,19 +148,31 @@ async fn open_session(
     let mut ssh = match client::connect(config, (host, port), handler).await {
         Ok(ssh) => ssh,
         Err(russh::Error::UnknownKey) => {
-            let presented = presented
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_else(|| "an unknown key".into());
-            return Err(match pin {
-                None => RemoteError::denied(format!(
-                    "the host key of {host} is not pinned: the server presents {presented}; \
-                     set sftp.host_key_fingerprint to accept it"
+            let key = lock(&presented).clone();
+            return Err(match (pin, key) {
+                (None, Some(key)) => RemoteError::unknown_host_key(
+                    format!(
+                        "the host key of {host} is not pinned: the server presents {}; \
+                         set sftp.host_key_fingerprint to accept it",
+                        key.sha256
+                    ),
+                    key,
+                ),
+                (None, None) => RemoteError::denied(format!(
+                    "the host key of {host} is not pinned; set sftp.host_key_fingerprint"
                 )),
-                Some(pin) => RemoteError::denied(format!(
-                    "host key mismatch for {host}: expected {pin}, the server presents {presented}"
-                )),
+                (Some(pin), key) => {
+                    let shown = key.map_or_else(
+                        || "an unknown key".to_owned(),
+                        |k| match pin {
+                            Pin::Sha256(_) => k.sha256,
+                            Pin::Md5(_) => k.md5,
+                        },
+                    );
+                    RemoteError::denied(format!(
+                        "host key mismatch for {host}: expected {pin}, the server presents {shown}"
+                    ))
+                }
             });
         }
         Err(russh::Error::NoCommonAlgo {
@@ -349,14 +362,6 @@ impl Pin {
         })
     }
 
-    /// The fingerprint of `key` in this pin's form.
-    fn fingerprint_of(&self, key: &KeyData) -> String {
-        match self {
-            Self::Sha256(_) => key.fingerprint(HashAlg::Sha256).to_string(),
-            Self::Md5(_) => md5_fingerprint(key),
-        }
-    }
-
     fn matches(&self, fingerprint: &str) -> bool {
         match self {
             Self::Sha256(pin) | Self::Md5(pin) => pin == fingerprint,
@@ -398,7 +403,7 @@ fn md5_fingerprint(key: &KeyData) -> String {
 /// and records (under `require`: enforces) the negotiated key exchange.
 struct HostKeyCheck {
     pin: Option<Pin>,
-    presented: Arc<Mutex<Option<String>>>,
+    presented: Arc<Mutex<Option<PresentedHostKey>>>,
     policy: KeyExchange,
     /// The algorithm of the first key exchange (rekeys are checked, not
     /// recorded).
@@ -416,17 +421,17 @@ impl client::Handler for HostKeyCheck {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.key_data(),
             PublicKeyOrCertificate::Certificate(cert) => cert.public_key(),
         };
-        // Named in the pin's own form; without a pin in the SHA-256 form
-        // current tools print.
-        let fingerprint = match &self.pin {
-            Some(pin) => pin.fingerprint_of(key),
-            None => key.fingerprint(HashAlg::Sha256).to_string(),
+        let presented = PresentedHostKey {
+            sha256: key.fingerprint(HashAlg::Sha256).to_string(),
+            md5: md5_fingerprint(key),
         };
-        let accepted = self
-            .pin
-            .as_ref()
-            .is_some_and(|pin| pin.matches(&fingerprint));
-        *self.presented.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
+        let accepted = self.pin.as_ref().is_some_and(|pin| {
+            pin.matches(match pin {
+                Pin::Sha256(_) => &presented.sha256,
+                Pin::Md5(_) => &presented.md5,
+            })
+        });
+        *lock(&self.presented) = Some(presented);
         Ok(accepted)
     }
 

@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { App } from "./App";
 import { renderApp } from "../test/render";
+import * as fixtures from "../ipc/mock/fixtures";
 
 describe("the shell", () => {
   it("has a sidebar with the five screens and opens on Upload", async () => {
@@ -32,7 +33,7 @@ describe("the shell", () => {
   });
 
   it("starts in the saved light theme", async () => {
-    await renderApp({ info: { version: "2026.12.0", theme: "light" } });
+    await renderApp({ info: { ...fixtures.appInfo, theme: "light" } });
 
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("light"));
   });

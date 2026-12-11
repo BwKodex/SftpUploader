@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::clock::Clock;
+use crate::host_key::HostKeyDecider;
 use crate::orchestrator;
 use crate::remote::Remote;
 use crate::secrets::SecretProvider;
@@ -41,6 +42,7 @@ pub struct Engine {
     deps: EngineDeps,
     state: Option<StateStore>,
     profiles: Option<ProfileStore>,
+    host_keys: Option<Arc<dyn HostKeyDecider>>,
 }
 
 impl Engine {
@@ -51,7 +53,16 @@ impl Engine {
             deps,
             state: None,
             profiles: None,
+            host_keys: None,
         }
+    }
+
+    /// Asks `decider` about a host key when no `sftp.host_key_fingerprint`
+    /// is configured (interactive surfaces). Without one such a Run ends
+    /// with exit code 3. See [`crate::host_key`].
+    pub fn with_host_key_decider(mut self, decider: Arc<dyn HostKeyDecider>) -> Self {
+        self.host_keys = Some(decider);
+        self
     }
 
     /// Finds the Packaging Profiles Sources name in `profiles`. Without
@@ -89,6 +100,7 @@ impl Engine {
                 cancel: cancel.clone(),
                 state: self.state.clone(),
                 profiles: self.profiles.clone(),
+                host_keys: self.host_keys.clone(),
             },
         ));
         RunHandle {
@@ -310,6 +322,19 @@ pub enum RunEvent {
         algorithm: String,
         post_quantum: bool,
     },
+    /// No host key is pinned and the server presented this one: the Run
+    /// waits for the surface's decider (see [`crate::host_key`]).
+    #[serde(rename_all = "camelCase")]
+    HostKeyPrompt {
+        host: String,
+        port: u16,
+        /// `SHA256:<base64>`: the form that is pinned when accepted.
+        sha256: String,
+        md5: String,
+    },
+    /// The answer to the [`RunEvent::HostKeyPrompt`] before it.
+    #[serde(rename_all = "camelCase")]
+    HostKeyDecided { accepted: bool },
     #[serde(rename_all = "camelCase")]
     Warning {
         source: Option<String>,

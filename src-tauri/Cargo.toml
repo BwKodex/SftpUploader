@@ -20,19 +20,24 @@ tauri-build = { version = "2.7", features = [] }
 sftpuploader-core = { workspace = true, features = ["specta"] }
 sftpuploader-engine = { workspace = true, features = ["specta"] }
 serde.workspace = true
+time.workspace = true
 toml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
 tauri = { version = "2.13", features = [] }
+# Folder and save pickers (Restore, Plan Summary export). Not the opener
+# plugin: it pulls in unmaintained zbus crates (RUSTSEC-2026-0370/0371); the
+# releases link uses `open_releases_page` instead.
+tauri-plugin-dialog = "2.9"
 # tauri-specta and specta are release candidates: pinned exactly.
 tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
 specta = { workspace = true, features = ["uuid1"] }
 specta-typescript = "=0.0.16"
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
-time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
