@@ -66,7 +66,7 @@ jobs:
       - name: Version consistency check
         run: cargo test --locked -p sftpuploader-cli --test version
       - name: Default test tier
-        run: cargo nextest run --locked
+        run: cargo nextest run --locked --no-fail-fast
 
   container:
     name: Container tier (linux-x64)

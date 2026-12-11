@@ -61,10 +61,10 @@ fn setup(machine: &str, user: Option<&str>) -> Setup {
     Setup { dir, inputs }
 }
 
-#[cfg(unix)]
 fn make_read_only(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(path, perms).unwrap();
 }
 
 fn read(path: &Path) -> String {
@@ -245,7 +245,6 @@ fn save_refuses_when_a_file_changed_on_disk_since_open() {
 #[test]
 fn users_add_and_remove_their_own_sources_only() {
     let s = setup(MACHINE, None);
-    #[cfg(unix)]
     make_read_only(&s.machine());
     let mut editor = s.editor();
     assert!(matches!(
@@ -259,7 +258,6 @@ fn users_add_and_remove_their_own_sources_only() {
     let sources = editor.sources();
     let names: Vec<_> = sources.iter().map(|s| (s.name.as_str(), s.own)).collect();
     assert_eq!(names, vec![("alpha", false), ("mine", true)]);
-    #[cfg(unix)]
     assert!(matches!(
         editor.remove_source("alpha"),
         Err(EditError::ReadOnly { .. })
