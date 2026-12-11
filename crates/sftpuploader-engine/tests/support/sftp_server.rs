@@ -100,6 +100,61 @@ impl SftpServer {
             .to_owned()
     }
 
+    /// The server's ed25519 host key fingerprint in the legacy MD5 form,
+    /// `MD5:aa:bb:...`.
+    pub fn md5_fingerprint(&self) -> String {
+        let out = self.exec(&["ssh-keygen", "-l", "-E", "md5", "-f", HOST_KEY]);
+        out.split_whitespace()
+            .nth(1)
+            .expect("ssh-keygen prints a fingerprint")
+            .to_owned()
+    }
+
+    /// Generates a key pair with the server's `ssh-keygen` (the extra
+    /// `args`, e.g. `-t ed25519 -N secret`) and returns the private key file's
+    /// text and the public key line. The key is not yet authorised.
+    pub fn keygen(&self, args: &[&str]) -> (String, String) {
+        self.exec(&["rm", "-f", "/tmp/key", "/tmp/key.pub"]);
+        let mut full = vec!["ssh-keygen", "-q", "-f", "/tmp/key", "-C", "test-key"];
+        full.extend_from_slice(args);
+        self.exec(&full);
+        (
+            self.exec(&["cat", "/tmp/key"]),
+            self.exec(&["cat", "/tmp/key.pub"]),
+        )
+    }
+
+    /// Adds a public key line to the account's `authorized_keys`.
+    pub fn authorize_key(&self, public_key: &str) {
+        let line = public_key.trim();
+        assert!(!line.contains('\''), "a plain public key line");
+        self.exec(&[
+            "sh",
+            "-c",
+            &format!(
+                "mkdir -p /config/.ssh && echo '{line}' >> /config/.ssh/authorized_keys && \
+                 chown -R {USER} /config/.ssh && chmod 700 /config/.ssh && \
+                 chmod 600 /config/.ssh/authorized_keys"
+            ),
+        ]);
+    }
+
+    /// Restarts the SFTP subsystem as `internal-sftp <flags>` (see
+    /// `sftp-server(8)`: `-P` denies requests, `-u` sets the umask). Takes
+    /// effect for new connections.
+    pub fn set_sftp_flags(&self, flags: &str) {
+        self.exec(&[
+            "sh",
+            "-c",
+            &format!(
+                "sed -i 's|^Subsystem.*|Subsystem sftp internal-sftp {flags}|' \
+                 /config/sshd/sshd_config && kill -HUP $(cat /config/sshd.pid)"
+            ),
+        ]);
+        std::thread::sleep(Duration::from_millis(300));
+        self.wait_until_ready();
+    }
+
     /// A `[sftp]` table for this server, pinned to its host key.
     pub fn sftp_toml(&self, remote_root: &str) -> String {
         format!(

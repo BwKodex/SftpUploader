@@ -30,8 +30,8 @@ fn expected_public_key() -> String {
 fn legacy_pem_rsa_keys_decrypt_with_every_common_cipher() {
     for cipher in ["des3", "aes128", "aes192", "aes256"] {
         let pem = fixture(&format!("rsa-legacy-{cipher}.pem"));
-        let key = decode_private_key(&pem, Some(PASSPHRASE))
-            .unwrap_or_else(|e| panic!("{cipher}: {e}"));
+        let key =
+            decode_private_key(&pem, Some(PASSPHRASE)).unwrap_or_else(|e| panic!("{cipher}: {e}"));
         let public = key.public_key().to_openssh().unwrap();
         assert_eq!(public, expected_public_key(), "{cipher}");
     }
@@ -66,7 +66,11 @@ fn an_encrypted_key_without_a_passphrase_names_the_secret_to_set() {
 fn an_unknown_legacy_cipher_is_refused_with_a_conversion_hint() {
     let pem = fixture("rsa-legacy-aes256.pem").replace("AES-256-CBC", "CAMELLIA-256-CBC");
     let error = decode_private_key(&pem, Some(PASSPHRASE)).unwrap_err();
-    assert!(error.message.contains("CAMELLIA-256-CBC"), "{}", error.message);
+    assert!(
+        error.message.contains("CAMELLIA-256-CBC"),
+        "{}",
+        error.message
+    );
     assert!(error.message.contains("ssh-keygen -p"), "{}", error.message);
 }
 

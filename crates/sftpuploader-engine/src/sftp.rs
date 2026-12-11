@@ -20,19 +20,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::client;
-use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use russh::keys::ssh_key::public::KeyData;
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use sftpuploader_core::config::SftpConfig;
+use sftpuploader_core::config::{AuthMethod, SftpConfig};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use zeroize::Zeroizing;
 
 use crate::remote::{
     AckedBytes, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
 };
-use crate::secrets::{SecretProvider, names};
+use crate::secrets::{Secret, SecretProvider, names};
 pub use crate::sftp_keys::decode_private_key;
 
 /// Bytes per SFTP WRITE request (OpenSSH's own client uses the same 32 KiB);
@@ -81,9 +83,7 @@ impl Remote for SftpRemote {
             .as_deref()
             .map(Pin::parse)
             .transpose()?;
-        let password = secrets.get(names::SFTP_PASSWORD).ok_or_else(|| {
-            RemoteError::failed(format!("no SFTP password: set {}", names::SFTP_PASSWORD))
-        })?;
+        let credentials = Credentials::load(destination, secrets)?;
 
         // `sftp.connect_timeout_seconds` bounds connecting, key exchange and
         // authentication together; `sftp.keep_alive_seconds` = 0 turns
@@ -96,7 +96,7 @@ impl Remote for SftpRemote {
             destination.port,
             username,
             pin,
-            password.expose(),
+            &credentials,
             keep_alive,
         );
         match tokio::time::timeout(connect_timeout, connect).await {
@@ -115,7 +115,7 @@ async fn open_session(
     port: u16,
     username: &str,
     pin: Option<Pin>,
-    password: &str,
+    credentials: &Credentials,
     keep_alive: Option<Duration>,
 ) -> Result<SftpSession, RemoteError> {
     let config = Arc::new(client::Config {
@@ -142,8 +142,7 @@ async fn open_session(
                      set sftp.host_key_fingerprint to accept it"
                 )),
                 Some(pin) => RemoteError::denied(format!(
-                    "host key mismatch for {host}: expected {}, the server presents {presented}",
-                    pin.0
+                    "host key mismatch for {host}: expected {pin}, the server presents {presented}"
                 )),
             });
         }
@@ -154,10 +153,23 @@ async fn open_session(
         }
     };
 
-    let auth = ssh
-        .authenticate_password(username, password)
-        .await
-        .map_err(|e| RemoteError::failed(format!("authentication failed: {e}")))?;
+    let auth = match credentials {
+        Credentials::Password(password) => {
+            ssh.authenticate_password(username, password.expose()).await
+        }
+        Credentials::Key(key) => {
+            // RSA keys sign with the best hash the server accepts (SHA-512 or
+            // SHA-256): servers refuse SHA-1 `ssh-rsa` nowadays.
+            let hash = ssh
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| RemoteError::failed(format!("authentication failed: {e}")))?
+                .flatten();
+            ssh.authenticate_publickey(username, PrivateKeyWithHashAlg::new(key.clone(), hash))
+                .await
+        }
+    }
+    .map_err(|e| RemoteError::failed(format!("authentication failed: {e}")))?;
     if !auth.success() {
         return Err(RemoteError::denied(format!(
             "authentication failed for user {username}"
@@ -194,26 +206,121 @@ async fn open_session(
     })
 }
 
-/// A configured host-key pin: the base64 part of a `SHA256:` fingerprint.
-#[derive(Debug, Clone)]
-struct Pin(String);
+/// How the session authenticates (`sftp.auth_method`).
+enum Credentials {
+    Password(Secret),
+    Key(Arc<PrivateKey>),
+}
 
-impl Pin {
-    fn parse(text: &str) -> Result<Self, RemoteError> {
-        let text = text.trim();
-        match text.split_once(':') {
-            Some((alg, b64)) if alg.eq_ignore_ascii_case("SHA256") && !b64.is_empty() => {
-                Ok(Self(format!("SHA256:{}", b64.trim_end_matches('='))))
+impl Credentials {
+    fn load(destination: &SftpConfig, secrets: &dyn SecretProvider) -> Result<Self, RemoteError> {
+        match destination.auth_method {
+            AuthMethod::Password => secrets
+                .get(names::SFTP_PASSWORD)
+                .map(Self::Password)
+                .ok_or_else(|| {
+                    RemoteError::failed(format!("no SFTP password: set {}", names::SFTP_PASSWORD))
+                }),
+            AuthMethod::PrivateKey => {
+                let path = destination
+                    .private_key_path
+                    .as_deref()
+                    .ok_or_else(|| RemoteError::failed("sftp.private_key_path is not set"))?;
+                let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+                    RemoteError::failed(format!(
+                        "cannot read the private key {}: {e}",
+                        path.display()
+                    ))
+                })?);
+                let passphrase = secrets.get(names::SFTP_KEY_PASSPHRASE);
+                let key = decode_private_key(&text, passphrase.as_ref().map(Secret::expose))
+                    .map_err(|e| {
+                        RemoteError::new(e.kind, format!("{}: {}", path.display(), e.message))
+                    })?;
+                Ok(Self::Key(Arc::new(key)))
             }
-            Some((alg, _)) if alg.eq_ignore_ascii_case("MD5") => Err(RemoteError::new(
-                RemoteErrorKind::Unsupported,
-                "MD5 host-key fingerprints are not supported yet; use the SHA256 form",
-            )),
-            _ => Err(RemoteError::failed(format!(
-                "sftp.host_key_fingerprint '{text}' is not of the form SHA256:<base64>"
-            ))),
         }
     }
+}
+
+/// A configured host-key pin (`sftp.host_key_fingerprint`), normalised to
+/// the form `ssh-keygen -l` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pin {
+    /// `SHA256:<base64 without padding>`.
+    Sha256(String),
+    /// `MD5:<lower-case hex pairs joined by colons>`.
+    Md5(String),
+}
+
+impl Pin {
+    /// Accepts `SHA256:<base64>` (padding optional), `MD5:aa:bb:...` and the
+    /// bare legacy `aa:bb:...` form; prefixes and hex digits in any case.
+    fn parse(text: &str) -> Result<Self, RemoteError> {
+        let text = text.trim();
+        let (alg, rest) = text.split_once(':').unwrap_or(("", text));
+        if alg.eq_ignore_ascii_case("SHA256") && !rest.is_empty() {
+            return Ok(Self::Sha256(format!(
+                "SHA256:{}",
+                rest.trim_end_matches('=')
+            )));
+        }
+        let md5 = if alg.eq_ignore_ascii_case("MD5") {
+            rest
+        } else {
+            text
+        };
+        parse_md5(md5).map(Self::Md5).ok_or_else(|| {
+            RemoteError::failed(format!(
+                "sftp.host_key_fingerprint '{text}' is not of the form SHA256:<base64> \
+                 or MD5:<16 hex pairs>"
+            ))
+        })
+    }
+
+    /// The fingerprint of `key` in this pin's form.
+    fn fingerprint_of(&self, key: &KeyData) -> String {
+        match self {
+            Self::Sha256(_) => key.fingerprint(HashAlg::Sha256).to_string(),
+            Self::Md5(_) => md5_fingerprint(key),
+        }
+    }
+
+    fn matches(&self, fingerprint: &str) -> bool {
+        match self {
+            Self::Sha256(pin) | Self::Md5(pin) => pin == fingerprint,
+        }
+    }
+}
+
+impl std::fmt::Display for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sha256(pin) | Self::Md5(pin) => f.write_str(pin),
+        }
+    }
+}
+
+/// `MD5:` and 16 lower-case hex pairs, from `aa:bb:...` in any case.
+fn parse_md5(text: &str) -> Option<String> {
+    let pairs: Vec<&str> = text.split(':').collect();
+    let valid = pairs.len() == 16
+        && pairs
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+    valid.then(|| format!("MD5:{}", pairs.join(":").to_ascii_lowercase()))
+}
+
+/// The legacy fingerprint, as `ssh-keygen -l -E md5` prints it: MD5 over
+/// the key's SSH wire encoding.
+fn md5_fingerprint(key: &KeyData) -> String {
+    let blob = PublicKey::from(key.clone()).to_bytes().unwrap_or_default();
+    let hex: Vec<String> = md5::compute(blob)
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("MD5:{}", hex.join(":"))
 }
 
 /// Checks the server's host key during key exchange, before authentication.
@@ -233,8 +340,16 @@ impl client::Handler for HostKeyCheck {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.key_data(),
             PublicKeyOrCertificate::Certificate(cert) => cert.public_key(),
         };
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let accepted = self.pin.as_ref().is_some_and(|pin| pin.0 == fingerprint);
+        // Named in the pin's own form; without a pin in the SHA-256 form
+        // current tools print.
+        let fingerprint = match &self.pin {
+            Some(pin) => pin.fingerprint_of(key),
+            None => key.fingerprint(HashAlg::Sha256).to_string(),
+        };
+        let accepted = self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| pin.matches(&fingerprint));
         *self.presented.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         Ok(accepted)
     }
