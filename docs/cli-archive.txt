@@ -1,0 +1,10 @@
+# Files the CLI release archive carries next to the `sftpuploader` binary,
+# one repository path per line. The release packaging reads this list;
+# crates/sftpuploader-cli/tests/docs.rs checks that every file exists.
+# The GUI embeds the same docs/*.md files as Help topics (one source).
+# Scheduler samples are not listed: they are built into the binary
+# (`sftpuploader print-scheduler-sample <kind>`).
+LICENSE
+docs/scheduling.md
+docs/first-launch.md
+docs/manifest.schema.json

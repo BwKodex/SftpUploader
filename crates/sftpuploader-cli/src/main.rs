@@ -20,7 +20,8 @@ const EXIT_CONFIG: u8 = 2;
 const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
                      [--headless | --tui | --validate-config | --list-runs | --init-data-dir \
                      | --list-secrets | --set-secret <name> | --clear-secret <name>] \
-                     [--config <path>] [--data-dir <path>] [--log-level <level>]";
+                     [--config <path>] [--data-dir <path>] [--log-level <level>]\n       \
+                     sftpuploader print-scheduler-sample <systemd|cron|launchd|task-scheduler|wrapper>";
 
 /// The flags the walking skeleton understands (the CLI ticket replaces this).
 #[derive(Default)]
@@ -103,6 +104,13 @@ fn main() -> ExitCode {
         [] | ["--help"] => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
+        }
+        ["print-scheduler-sample", ..] => {
+            return ExitCode::from(sftpuploader_cli::scheduler_samples::print_scheduler_sample(
+                &args[1..],
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ));
         }
         _ => {}
     }

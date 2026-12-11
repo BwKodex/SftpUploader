@@ -10,14 +10,23 @@
 //! companion template expanded for that file) was found in the scan and is
 //! itself kept; otherwise the file falls through to the Archive rules and
 //! the policy default.
+//!
+//! With a `group_pattern` or `run_pattern`, packed files go to one Archive
+//! per (Archive rule if any, Run Unit, Group): `{run}/{group}.zip`, or the
+//! run-level `{run}/_run.zip` for files without a Group (`{run}/` is
+//! dropped for files without a Run Unit). Entry names are the full
+//! Source-relative paths, so extracting every Archive at the Source root
+//! rebuilds the tree; a manual `unzip` inside a run folder repeats the
+//! prefix (use `unzip -d <Source root>`). The global legacy `archive.rules`
+//! ignore both patterns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use regex::Regex;
 
 use crate::archive::{
     LegacyRules, NameContext, Plan, PlanFile, PlannedArchive, PlannedMember, expand,
-    mark_collisions, parent,
+    mark_collisions, parent, percent_encode,
 };
 use crate::config::{
     Config, ConfigError, PackagingPolicy, RuleKind, SourceConfig, compile_pattern,
@@ -25,8 +34,15 @@ use crate::config::{
 use crate::manifest::compare_paths;
 use crate::zip::compare_entry_names;
 
-/// The default name of a run-level Archive when there is no run pattern.
+/// The name of the policy-default Archive of a Source without group or
+/// run patterns: the run-level Archive of its only Run Unit.
 const RUN_LEVEL_NAME: &str = "_run.zip";
+
+/// The default name of an Archive of one (Run Unit, Group).
+const GROUPED_TEMPLATE: &str = "{run}/{group}.zip";
+
+/// The default name of the run-level Archive of a Run Unit.
+const RUN_LEVEL_TEMPLATE: &str = "{run}/_run.zip";
 
 /// The built-in junk files (`ignore.use_defaults`), in any directory.
 const JUNK_PATTERN: &str = r"(^|/)(\.DS_Store|Thumbs\.db|desktop\.ini)$";
@@ -46,6 +62,10 @@ pub struct Packager {
     /// The global legacy `archive.rules`: ranked with the Archive rules,
     /// after the Source's own.
     legacy: LegacyRules,
+    /// `group_pattern`, with its `(?<group>…)` capture.
+    group: Option<Regex>,
+    /// `run_pattern`, with its `(?<run>…)` capture.
+    run: Option<Regex>,
 }
 
 /// A Keep rule that declares a Companion.
@@ -98,7 +118,30 @@ impl Packager {
             companions: Vec::new(),
             archive: Vec::new(),
             legacy: LegacyRules::default(),
+            group: None,
+            run: None,
         };
+        let captures = [
+            ("group_pattern", "group", &source.group_pattern),
+            ("run_pattern", "run", &source.run_pattern),
+        ];
+        for (key, capture, text) in captures {
+            let Some(text) = text else { continue };
+            let key = format!("{at}.{key}");
+            let Some(regex) = pattern(&key, text, &mut problems) else {
+                continue;
+            };
+            if !regex.capture_names().flatten().any(|n| n == capture) {
+                problems.push(format!(
+                    "{key}: the pattern has no named capture `(?<{capture}>...)`; \
+                     wrap the part that names the {capture} in `(?<{capture}>...)`"
+                ));
+            } else if capture == "group" {
+                packager.group = Some(regex);
+            } else {
+                packager.run = Some(regex);
+            }
+        }
         match LegacyRules::compile(&config.archive.rules) {
             Ok(legacy) => packager.legacy = legacy,
             Err(e) => problems.push(e.to_string()),
@@ -179,24 +222,28 @@ impl Packager {
         }
         plan.as_is.sort_unstable();
         plan.default_routed.sort_unstable();
-        if !default_packed.is_empty() {
-            // The Source root is the only Run Unit and there is no Group, so
-            // this is its run-level Archive.
-            plan.archives.push(archive(
-                RUN_LEVEL_NAME.to_owned(),
-                None,
-                default_packed,
-                files,
-            ));
-        }
-        for (rule, indices) in packed.into_iter().enumerate() {
-            if indices.is_empty() {
-                continue;
+        if self.group.is_some() || self.run.is_some() {
+            self.pack_grouped(&mut plan, packed, default_packed, files, names);
+        } else {
+            if !default_packed.is_empty() {
+                // The Source root is the only Run Unit and there is no Group,
+                // so this is its run-level Archive.
+                plan.archives.push(archive(
+                    RUN_LEVEL_NAME.to_owned(),
+                    None,
+                    default_packed,
+                    files,
+                ));
             }
-            let name = &self.archive[rule].0;
-            let path = expand("{rule}-{dir}.zip", name, &names.source, names.date);
-            plan.archives
-                .push(archive(path, Some(name.clone()), indices, files));
+            for (rule, indices) in packed.into_iter().enumerate() {
+                if indices.is_empty() {
+                    continue;
+                }
+                let name = &self.archive[rule].0;
+                let path = expand("{rule}-{dir}.zip", name, &names.source, names.date);
+                plan.archives
+                    .push(archive(path, Some(name.clone()), indices, files));
+            }
         }
         for archive in &mut plan.archives {
             archive.collision = None;
@@ -205,6 +252,63 @@ impl Packager {
         plan.archives
             .sort_by(|a, b| compare_paths(&a.path, &b.path));
         plan
+    }
+
+    /// The Run Unit of a file: the single distinct value the `run_pattern`
+    /// captures in its path, if any.
+    pub fn run_unit_of(&self, path: &str) -> Option<String> {
+        single_capture(self.run.as_ref()?, "run", path)
+    }
+
+    /// The Group of a file: the single distinct value the `group_pattern`
+    /// captures in its path, if any.
+    pub fn group_of(&self, path: &str) -> Option<String> {
+        single_capture(self.group.as_ref()?, "group", path)
+    }
+
+    /// Packs per Archive identity (Archive rule if any, Run Unit, Group);
+    /// files without a Group go to their Run Unit's run-level Archive.
+    fn pack_grouped(
+        &self,
+        plan: &mut Plan,
+        packed: Vec<Vec<usize>>,
+        default_packed: Vec<usize>,
+        files: &[PlanFile],
+        names: &NameContext,
+    ) {
+        type Identity = (Option<usize>, Option<String>, Option<String>);
+        let mut sets: BTreeMap<Identity, Vec<usize>> = BTreeMap::new();
+        let by_rule = packed
+            .into_iter()
+            .enumerate()
+            .map(|(rule, indices)| (Some(rule), indices));
+        for (rule, indices) in by_rule.chain([(None, default_packed)]) {
+            for index in indices {
+                let path = &files[index].path;
+                let identity = (rule, self.run_unit_of(path), self.group_of(path));
+                sets.entry(identity).or_default().push(index);
+            }
+        }
+        for ((rule, run_unit, group), indices) in sets {
+            let rule = rule.map(|r| self.archive[r].0.clone());
+            let template = if group.is_some() {
+                GROUPED_TEMPLATE
+            } else {
+                RUN_LEVEL_TEMPLATE
+            };
+            let path = expand_grouped(
+                template,
+                rule.as_deref().unwrap_or_default(),
+                names,
+                run_unit.as_deref(),
+                group.as_deref(),
+            );
+            let mut archive = archive(path, rule, indices, files);
+            archive.run_level = group.is_none();
+            archive.run_unit = run_unit;
+            archive.group = group;
+            plan.archives.push(archive);
+        }
     }
 
     /// Routes every file, resolving companions against the whole scan.
@@ -434,6 +538,46 @@ fn parse_template(template: &str, pattern: &Regex) -> Result<Vec<Part>, (String,
     Ok(parts)
 }
 
+/// The one distinct non-empty value of the capture `name` in `path`; none or
+/// several distinct values give `None`.
+fn single_capture(regex: &Regex, name: &str, path: &str) -> Option<String> {
+    let mut found: Option<&str> = None;
+    for captures in regex.captures_iter(path) {
+        let Some(value) = captures.name(name).map(|m| m.as_str()) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match found {
+            None => found = Some(value),
+            Some(seen) if seen == value => {}
+            Some(_) => return None,
+        }
+    }
+    found.map(str::to_owned)
+}
+
+/// Expands an Archive name template with `{run}` and `{group}` besides
+/// `{rule}`, `{dir}` and `{date}`; without a Run Unit a leading `{run}/` is
+/// dropped. Every value is percent-encoded.
+fn expand_grouped(
+    template: &str,
+    rule: &str,
+    names: &NameContext,
+    run_unit: Option<&str>,
+    group: Option<&str>,
+) -> String {
+    let template = match run_unit {
+        Some(_) => template,
+        None => template.strip_prefix("{run}/").unwrap_or(template),
+    };
+    // Expanded values are percent-encoded, so they hold no `{`.
+    expand(template, rule, &names.source, names.date)
+        .replace("{run}", &percent_encode(run_unit.unwrap_or_default()))
+        .replace("{group}", &percent_encode(group.unwrap_or_default()))
+}
+
 /// An Archive at the Source root holding `indices` under their full paths.
 fn archive(
     path: String,
@@ -453,6 +597,9 @@ fn archive(
         path,
         rule,
         entry_base: None,
+        run_unit: None,
+        group: None,
+        run_level: false,
         members,
         collision: None,
     }

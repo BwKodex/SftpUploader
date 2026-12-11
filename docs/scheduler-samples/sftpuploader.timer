@@ -1,0 +1,16 @@
+# SftpUploader: systemd timer sample (Linux). See docs/scheduling.md.
+# Save as /etc/systemd/system/sftpuploader.timer, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sftpuploader.timer
+[Unit]
+Description=Start an SftpUploader upload Run every day
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=10min
+# Catch up on a start missed while the machine was off.
+Persistent=true
+Unit=sftpuploader.service
+
+[Install]
+WantedBy=timers.target
