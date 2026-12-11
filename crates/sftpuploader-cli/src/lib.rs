@@ -1,6 +1,7 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod scheduler_samples;
 pub mod secrets;
 
 use std::io::Write;
