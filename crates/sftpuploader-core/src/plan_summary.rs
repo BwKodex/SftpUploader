@@ -237,8 +237,12 @@ fn summarize(input: &SourcePlan<'_>) -> (SourceSummary, Vec<PlanWarning>) {
     for archive in &plan.archives {
         let bytes: u64 = archive.members.iter().map(|m| size(m.index)).sum();
         let members = archive.members.len() as u64;
-        let shape = archive_masker(masker, archive.run_unit.as_deref(), archive.group.as_deref())
-            .shape(&archive.path);
+        let shape = archive_masker(
+            masker,
+            archive.run_unit.as_deref(),
+            archive.group.as_deref(),
+        )
+        .shape(&archive.path);
         if let Some(rule) = &archive.rule {
             let tally = rules.entry(rule.clone()).or_insert_with(|| RuleTally {
                 rule: rule.clone(),

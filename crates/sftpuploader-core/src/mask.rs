@@ -89,7 +89,8 @@ impl Masker {
 
     /// Masks every value of the named capture `name` of `regex` as `token`.
     pub fn capture(mut self, regex: Regex, name: &str, token: &str) -> Self {
-        self.captures.push((regex, name.to_owned(), token.to_owned()));
+        self.captures
+            .push((regex, name.to_owned(), token.to_owned()));
         self
     }
 

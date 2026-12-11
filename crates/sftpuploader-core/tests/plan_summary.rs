@@ -54,7 +54,12 @@ fn files() -> Vec<PlanFile> {
     ]
 }
 
-fn summary_of(config: &str, files: &[PlanFile], masks: &[MaskPattern], warn_mib: u64) -> PlanSummary {
+fn summary_of(
+    config: &str,
+    files: &[PlanFile],
+    masks: &[MaskPattern],
+    warn_mib: u64,
+) -> PlanSummary {
     let config = Config::from_toml_str(config).unwrap();
     let source = &config.source[0];
     let packager = Packager::compile(&config, source).unwrap();

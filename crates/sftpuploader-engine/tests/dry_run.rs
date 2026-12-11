@@ -147,10 +147,10 @@ async fn a_dry_run_never_connects_nor_uploads() {
     assert_eq!(w.remote.connections(), 0);
     assert!(w.remote.object("/upload/alpha/manifest.json").is_none());
     assert!(
-        !outcome
-            .events
-            .iter()
-            .any(|e| matches!(e, RunEvent::FileOutcome { .. } | RunEvent::ArchiveBuilt { .. })),
+        !outcome.events.iter().any(|e| matches!(
+            e,
+            RunEvent::FileOutcome { .. } | RunEvent::ArchiveBuilt { .. }
+        )),
         "{:?}",
         outcome.events
     );
@@ -162,8 +162,21 @@ async fn the_summary_is_masked_with_the_profile_patterns_and_threshold() {
     let outcome = run(&w.engine, dry_run(SourceSelection::All)).await;
     let summary = outcome.summary.expect("a Plan Summary event");
     let text = summary.to_json();
-    for secret in ["RUNX", "CASEALPHA", "CASEBRAVO", "CASECHARLIE", "SMITH", "4711", "/data/"] {
-        assert!(!text.to_ascii_uppercase().contains(&secret.to_ascii_uppercase()), "{secret}:\n{text}");
+    for secret in [
+        "RUNX",
+        "CASEALPHA",
+        "CASEBRAVO",
+        "CASECHARLIE",
+        "SMITH",
+        "4711",
+        "/data/",
+    ] {
+        assert!(
+            !text
+                .to_ascii_uppercase()
+                .contains(&secret.to_ascii_uppercase()),
+            "{secret}:\n{text}"
+        );
     }
     assert!(text.contains("{run}/{group}/notes_<name>.txt"), "{text}");
     let names: Vec<&str> = summary.sources.iter().map(|s| s.source.as_str()).collect();
@@ -189,7 +202,11 @@ async fn the_summary_is_masked_with_the_profile_patterns_and_threshold() {
 #[tokio::test]
 async fn the_per_file_report_keeps_real_paths() {
     let w = world();
-    let outcome = run(&w.engine, dry_run(SourceSelection::Only(vec!["alpha".into()]))).await;
+    let outcome = run(
+        &w.engine,
+        dry_run(SourceSelection::Only(vec!["alpha".into()])),
+    )
+    .await;
     assert_eq!(outcome.report.len(), 1);
     let (source, files) = &outcome.report[0];
     assert_eq!(source, "alpha");
@@ -217,7 +234,11 @@ async fn a_dry_run_records_nothing_in_the_upload_state() {
 #[tokio::test]
 async fn an_unknown_source_is_a_configuration_error() {
     let w = world();
-    let outcome = run(&w.engine, dry_run(SourceSelection::Only(vec!["nope".into()]))).await;
+    let outcome = run(
+        &w.engine,
+        dry_run(SourceSelection::Only(vec!["nope".into()])),
+    )
+    .await;
     assert_eq!(outcome.exit, ExitCode::ConfigError);
     assert!(outcome.summary.is_none());
 }

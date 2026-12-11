@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
+use sftpuploader_cli::dry_run::SourceArg;
 use sftpuploader_core::config::ConfigInputs;
 use sftpuploader_engine::EngineDeps;
 use sftpuploader_engine::clock::SystemClock;
@@ -89,10 +90,17 @@ impl Fixture {
 
     /// `--retry-failed <run_id>` through the library: (exit, stdout, stderr).
     fn retry(&self, run_id: &str) -> (u8, String, String) {
+        self.retry_sources(run_id, &[])
+    }
+
+    /// `--retry-failed <run_id> --source <name>...` through the library.
+    fn retry_sources(&self, run_id: &str, sources: &[&str]) -> (u8, String, String) {
+        let sources: Vec<SourceArg> = sources.iter().map(|s| SourceArg::parse(s)).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = sftpuploader_cli::retry_failed_with(
             &self.inputs(),
             run_id.parse().unwrap(),
+            &sources,
             self.deps(),
             Some(&self.data_dir),
             &mut out,
@@ -142,6 +150,30 @@ fn a_retry_uploads_only_the_failed_files_and_is_listed_as_a_retry() {
         .unwrap();
     assert_eq!(runs[0].mode, "retry");
     assert_eq!(runs[0].retry_of.map(|id| id.to_string()), Some(failed_run));
+}
+
+#[test]
+fn source_narrows_a_retry_to_the_named_sources() {
+    let f = fixture();
+    let failed_run = f.run_with_a_failure();
+    // A second Source, without failures in that Run.
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    let directory = toml::Value::String(f.dir.path().join("data").to_string_lossy().into_owned());
+    config.push_str(&format!(
+        "\n[[source]]\nname = \"beta\"\ndirectory = {directory}\n"
+    ));
+    std::fs::write(&f.config, config).unwrap();
+
+    let (code, _, err) = f.retry_sources(&failed_run, &["beta"]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("no failed files in the selected Sources"),
+        "{err}"
+    );
+
+    let (code, out, err) = f.retry_sources(&failed_run, &["alpha"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "succeeded=1 skipped=0 failed=0 exit=0 report=-\n");
 }
 
 #[test]

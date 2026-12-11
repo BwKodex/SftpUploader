@@ -1,6 +1,7 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod dry_run;
 pub mod restore;
 pub mod scheduler_samples;
 pub mod secrets;
@@ -17,6 +18,8 @@ use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{
     Engine, EngineDeps, FileOutcome, RunEvent, RunId, RunMode, RunRequest, RunResult,
 };
+
+use crate::dry_run::{SourceArg, selection};
 use time::format_description::well_known::Rfc3339;
 
 /// The one line a Headless Run prints to stdout, without the newline.
@@ -74,14 +77,16 @@ pub fn run_headless_with(
         Some(dir) => DataDir::Given(dir),
         None => DataDir::None,
     };
-    headless(inputs, RunMode::Upload, deps, target, stdout, stderr)
+    headless(inputs, RunMode::Upload, &[], deps, target, stdout, stderr)
 }
 
 /// The binary's Headless Run: the Data Directory comes from the
 /// configuration (`--data-dir`, `state.path`, else the OS default) and must
 /// exist; the Run holds its run lock (exit 4 when another Run does).
+/// `sources` (`--source <name>`) narrows the Run to those Sources.
 pub fn run_headless_shared(
     inputs: &ConfigInputs,
+    sources: &[SourceArg],
     deps: EngineDeps,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -89,6 +94,7 @@ pub fn run_headless_shared(
     headless(
         inputs,
         RunMode::Upload,
+        sources,
         deps,
         DataDir::FromConfig,
         stdout,
@@ -99,10 +105,12 @@ pub fn run_headless_shared(
 /// `--retry-failed <run-id>` with the Upload State in `data_dir`: a Headless
 /// Run limited to the files that failed in `retry_of`, over its Sources. An
 /// unknown Run, one without failed files, or no Upload State (`None`) exits
-/// 2 before anything connects.
+/// 2 before anything connects. `sources` (`--source <name>`) narrows the
+/// retry to those of its Sources.
 pub fn retry_failed_with(
     inputs: &ConfigInputs,
     retry_of: RunId,
+    sources: &[SourceArg],
     deps: EngineDeps,
     data_dir: Option<&Path>,
     stdout: &mut dyn Write,
@@ -115,6 +123,7 @@ pub fn retry_failed_with(
     headless(
         inputs,
         RunMode::Retry { retry_of },
+        sources,
         deps,
         target,
         stdout,
@@ -127,6 +136,7 @@ pub fn retry_failed_with(
 pub fn retry_failed_shared(
     inputs: &ConfigInputs,
     retry_of: RunId,
+    sources: &[SourceArg],
     deps: EngineDeps,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -134,6 +144,7 @@ pub fn retry_failed_shared(
     headless(
         inputs,
         RunMode::Retry { retry_of },
+        sources,
         deps,
         DataDir::FromConfig,
         stdout,
@@ -152,6 +163,7 @@ enum DataDir<'a> {
 fn headless(
     inputs: &ConfigInputs,
     mode: RunMode,
+    sources: &[SourceArg],
     deps: EngineDeps,
     data_dir: DataDir<'_>,
     stdout: &mut dyn Write,
@@ -164,6 +176,15 @@ fn headless(
     let Ok(config) = loaded.into_config() else {
         return ExitCode::ConfigError.code();
     };
+    // `--source <name>=<path>` is for a Dry Run only (parity-and-cli.md).
+    if let Some(arg) = sources.iter().find(|a| a.path.is_some()) {
+        let _ = writeln!(
+            stderr,
+            "sftpuploader: --source {}=<path> overrides a Source path only for --dry-run",
+            arg.name
+        );
+        return ExitCode::ConfigError.code();
+    }
     let data_dir = match data_dir {
         DataDir::None => None,
         DataDir::Given(dir) => Some(dir.to_path_buf()),
@@ -196,6 +217,7 @@ fn headless(
         }
         let mut handle = engine.start(RunRequest {
             mode,
+            sources: selection(sources),
             ..RunRequest::upload(config)
         });
         let cancel = handle.cancel_token();
