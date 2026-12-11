@@ -1,0 +1,18 @@
+[package]
+name = "sftpuploader-core"
+description = "Pure logic for SftpUploader: rules, Archive planning, zip writing, Manifest, config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test tiers, off by default (docs/spec/delivery.md).
+container-tests = []
+scale-tests = []
+
+[lints]
+workspace = true

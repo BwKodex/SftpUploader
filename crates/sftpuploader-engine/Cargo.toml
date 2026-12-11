@@ -1,0 +1,21 @@
+[package]
+name = "sftpuploader-engine"
+description = "Async orchestration and adapters for SftpUploader: SFTP, Sources, Upload State, Secret Store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test tiers, off by default (docs/spec/delivery.md).
+container-tests = ["sftpuploader-core/container-tests"]
+scale-tests = ["sftpuploader-core/scale-tests"]
+
+[dependencies]
+sftpuploader-core.workspace = true
+
+[lints]
+workspace = true

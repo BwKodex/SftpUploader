@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sftpuploader-core",
+    "crates/sftpuploader-engine",
+    "crates/sftpuploader-cli",
+    "src-tauri",
+]
+# The Tauri app is left out of the default members so a plain `cargo build`,
+# `cargo test` or `cargo clippy` (no `--workspace`) never needs a front end or
+# Tauri's system libraries. CI uses the default members.
+default-members = [
+    "crates/sftpuploader-core",
+    "crates/sftpuploader-engine",
+    "crates/sftpuploader-cli",
+]
+
+[workspace.package]
+# The single source of the tool version: CalVer YYYY.M.MICRO, month unpadded.
+# It feeds `sftpuploader --version`, the Manifest `toolVersion` and the Tauri
+# app version. crates/sftpuploader-cli/tests/version.rs fails on disagreement.
+version = "2026.12.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/BwKodex/SftpUploader"
+publish = false
+
+[workspace.dependencies]
+sftpuploader-core = { path = "crates/sftpuploader-core" }
+sftpuploader-engine = { path = "crates/sftpuploader-engine" }
+toml = "0.9"
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
