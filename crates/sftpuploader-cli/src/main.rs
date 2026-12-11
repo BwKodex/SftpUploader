@@ -21,7 +21,8 @@ const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
                      [--headless | --validate-config | --list-runs | --init-data-dir \
                      | --list-secrets | --set-secret <name> | --clear-secret <name>] \
                      [--config <path>] [--data-dir <path>] [--log-level <level>]\n       \
-                     sftpuploader print-scheduler-sample <systemd|cron|launchd|task-scheduler|wrapper>";
+                     sftpuploader print-scheduler-sample <systemd|cron|launchd|task-scheduler|wrapper>\n       \
+                     sftpuploader restore --from <dir> --to <dir> [--dry-run]";
 
 /// The flags the walking skeleton understands (the CLI ticket replaces this).
 #[derive(Default)]
@@ -104,6 +105,13 @@ fn main() -> ExitCode {
         }
         ["print-scheduler-sample", ..] => {
             return ExitCode::from(sftpuploader_cli::scheduler_samples::print_scheduler_sample(
+                &args[1..],
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ));
+        }
+        ["restore", ..] => {
+            return ExitCode::from(sftpuploader_cli::restore::restore_command(
                 &args[1..],
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
