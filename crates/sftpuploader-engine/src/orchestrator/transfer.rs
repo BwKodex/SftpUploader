@@ -319,6 +319,14 @@ impl Run {
             Ok(staging) => staging,
             Err(reason) => return Ok(Err(reason.clone())),
         };
+        let estimate: u64 = archive
+            .members
+            .iter()
+            .map(|m| job.files[m.index].size)
+            .sum();
+        if let Err(reason) = self.check_free_space(staging, estimate) {
+            return Ok(Err(reason));
+        }
         let built = tokio::select! {
             _ = self.ctx.cancel.cancelled() => return Err(ExitCode::Cancelled),
             built = archives::build(
@@ -339,7 +347,39 @@ impl Run {
                 bytes: built.size,
             });
         }
+        let warn_above = self.config.archive.warn_above_bytes;
+        if let Ok(built) = &built
+            && warn_above > 0
+            && built.size > warn_above
+        {
+            self.warn(
+                Some(job.name),
+                format!(
+                    "{}: the Archive is {} bytes, above archive.warn_above_bytes ({warn_above})",
+                    archive.path, built.size
+                ),
+            );
+        }
         Ok(built)
+    }
+
+    /// `archive.min_free_space_bytes`: the Staging volume keeps at least
+    /// that much free after an Archive of about `estimate` bytes is built.
+    fn check_free_space(&self, staging: &Staging, estimate: u64) -> Result<(), String> {
+        let floor = self.config.archive.min_free_space_bytes;
+        if floor == 0 {
+            return Ok(());
+        }
+        let available = fs4::available_space(staging.dir())
+            .map_err(|e| format!("cannot read the free space of the Staging Folder: {e}"))?;
+        let needed = estimate.saturating_add(floor);
+        if available < needed {
+            return Err(format!(
+                "not enough free space in the Staging Folder: {available} bytes available, \
+                 {needed} needed (the Archive plus archive.min_free_space_bytes)"
+            ));
+        }
+        Ok(())
     }
 
     /// Uploads and publishes one file or built Archive, again after a

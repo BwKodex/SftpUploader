@@ -42,6 +42,11 @@ impl Staging {
         })
     }
 
+    /// The Run's folder.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// A fresh file name inside the Run's folder.
     fn next_file(&self) -> PathBuf {
         let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;

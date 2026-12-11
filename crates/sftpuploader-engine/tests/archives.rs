@@ -358,3 +358,62 @@ async fn with_upload_state_an_unchanged_archive_is_skipped_and_a_changed_member_
         "a changed member uploads its Archive again"
     );
 }
+
+async fn run_collecting(w: &World, rules: &str) -> (ExitCode, Vec<RunEvent>) {
+    let mut handle = w.engine.start(w.request(rules));
+    let mut events = handle.events();
+    let result = handle.join().await;
+    let mut all = Vec::new();
+    while let Some(event) = events.recv().await {
+        all.push(event);
+    }
+    (result.exit_code, all)
+}
+
+#[tokio::test]
+async fn an_archive_is_not_built_when_the_staging_volume_would_drop_below_its_free_space_floor() {
+    let w = world(golden_source());
+    // More than any volume holds.
+    let rules = format!("min_free_space_bytes = {}\n{PER_RULE}", u64::MAX / 2);
+
+    let (exit, events) = run_collecting(&w, &rules).await;
+
+    assert_eq!(exit, ExitCode::SomeFailed);
+    assert!(w.remote.object("/upload/alpha/slides.zip").is_none());
+    assert!(w.remote.object("/upload/alpha/readme.txt").is_some());
+    let reason = events.iter().find_map(|e| match e {
+        RunEvent::FileOutcome {
+            path,
+            outcome: FileOutcome::Failed,
+            reason,
+            ..
+        } if path == "slides.zip" => reason.clone(),
+        _ => None,
+    });
+    let reason = reason.expect("the Archive failed");
+    assert!(reason.contains("free space"), "{reason}");
+}
+
+#[tokio::test]
+async fn an_archive_above_the_warning_size_is_a_warning_and_still_uploads() {
+    let w = world(golden_source());
+    let rules = format!("warn_above_bytes = 10\n{PER_RULE}");
+
+    let (exit, events) = run_collecting(&w, &rules).await;
+
+    assert_eq!(exit, ExitCode::Ok);
+    assert_eq!(w.remote.object("/upload/alpha/slides.zip"), Some(golden()));
+    let warnings: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Warning { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("slides.zip") && w.contains("warn_above_bytes")),
+        "{warnings:?}"
+    );
+}

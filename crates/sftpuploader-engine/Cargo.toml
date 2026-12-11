@@ -49,6 +49,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-log.workspace = true
 regex.workspace = true
+fs4.workspace = true
 
 # Machine ID without a subprocess: IOKit's IOPlatformUUID (via gethostuuid) on
 # macOS, the registry MachineGuid on Windows. Linux reads files directly.
