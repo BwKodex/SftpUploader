@@ -73,6 +73,7 @@ fn summary_of(
     summary.add_source(&SourcePlan {
         source: &source.name,
         policy: source.packaging_policy,
+        profile: None,
         files,
         plan: &plan,
         masker: &masker,
@@ -108,6 +109,7 @@ fn counts_and_sizes_per_rule_and_archive_set() {
     let source = &summary["sources"][0];
     assert_eq!(source["source"], "alpha");
     assert_eq!(source["policy"], "archive");
+    assert_eq!(source["profile"], Value::Null);
     assert_eq!(source["files"], 8);
     assert_eq!(source["ignored"], json!({ "files": 1 }));
     assert_eq!(source["kept"], json!({ "files": 1, "bytes": 30 }));

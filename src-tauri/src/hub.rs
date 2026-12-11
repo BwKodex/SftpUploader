@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use sftpuploader_core::config::{ConfigInputs, Severity, load};
+use sftpuploader_core::plan_summary::PlanSummary;
 use sftpuploader_core::profile::ProfileStore;
 use sftpuploader_engine::data_dir::{LockError, RunLock};
 use sftpuploader_engine::state::StateStore;
@@ -108,6 +109,8 @@ pub struct RunHub {
     deps: EngineDeps,
     inputs: Arc<ConfigInputs>,
     current: Arc<Mutex<Option<Current>>>,
+    /// The Plan Summary of the latest Dry Run since the app launched.
+    latest_plan: Arc<Mutex<Option<PlanSummary>>>,
 }
 
 impl RunHub {
@@ -116,6 +119,7 @@ impl RunHub {
             deps,
             inputs: Arc::new(inputs),
             current: Arc::new(Mutex::new(None)),
+            latest_plan: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -231,7 +235,18 @@ impl RunHub {
         Ok(run_id)
     }
 
+    /// The Plan Summary of the latest Dry Run since the app launched.
+    pub fn latest_plan_summary(&self) -> Option<PlanSummary> {
+        self.latest_plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn push_event(&self, run_id: RunId, event: RunEvent) {
+        if let RunEvent::PlanSummary { summary } = &event {
+            *self.latest_plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary.clone());
+        }
         let mut current = self.lock();
         let Some(c) = current.as_mut().filter(|c| c.run_id == run_id) else {
             return;

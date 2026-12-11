@@ -174,15 +174,17 @@ describe("the inline Plan Summary", () => {
     expect(await screen.findByText(/no Dry Run yet/i)).toBeInTheDocument();
   });
 
-  it("shows the latest plan's shapes, routes and warnings, and hides again", async () => {
+  it("shows the latest plan's Archive sets, default-routed shapes and warnings, and hides again", async () => {
     const { user } = await renderApp({ plan: fixtures.planSummary });
 
     await user.click(screen.getByRole("button", { name: "View plan" }));
 
     const plan = await screen.findByRole("region", { name: "Plan Summary" });
-    expect(within(plan).getByText("{group}/img_#.tif")).toBeInTheDocument();
+    expect(within(plan).getByText("{run}/{group}.zip")).toBeInTheDocument();
+    expect(within(plan).getByText(/120 Archives \(rule images\)/)).toBeInTheDocument();
+    expect(within(plan).getByText("misc/#.dat")).toBeInTheDocument();
     expect(within(plan).getByText("default-routed")).toBeInTheDocument();
-    expect(within(plan).getByText(/152 files matched no rule/)).toBeInTheDocument();
+    expect(within(plan).getByText(/above 100 MiB planned into Archives/)).toBeInTheDocument();
     expect(within(plan).getByText(/scanner-profile v3/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Hide plan" }));

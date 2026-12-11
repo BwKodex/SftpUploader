@@ -17,7 +17,7 @@ export const commands = {
 	activeRun: (events: Channel<RunEvent_Serialize>, progress: Channel<ProgressSnapshot_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<AttachedRun | null>("active_run", { events, progress }, options),
 	cancelRun: (runId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_run", { runId }, options),
 	uploadView: (options?: InvokeOptions) => __TAURI_INVOKE<UploadView_Serialize>("upload_view", undefined, options),
-	/** The latest Dry Run's Plan Summary. None until the Dry Run ticket lands. */
+	/** The Plan Summary of the latest Dry Run since the app launched. */
 	latestPlanSummary: (options?: InvokeOptions) => __TAURI_INVOKE<PlanSummary_Serialize | null>("latest_plan_summary", undefined, options),
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("app_info", undefined, options),
 	/** Saves the theme as the user's `ui.theme`. */
@@ -108,11 +108,54 @@ export type AppInfo = {
 	theme: Theme,
 };
 
+/**
+ *  Archives of one rule (`None`: packed by the `archive` policy) whose paths
+ *  share a Shape, such as every `{run}/{group}.zip`.
+ */
+export type ArchiveSet = ArchiveSet_Serialize | ArchiveSet_Deserialize;
+
+/**
+ *  Archives of one rule (`None`: packed by the `archive` policy) whose paths
+ *  share a Shape, such as every `{run}/{group}.zip`.
+ */
+export type ArchiveSet_Deserialize = {
+	rule?: string | null,
+	shape: string,
+	archives: number,
+	/**  Members, and the sum of their sizes (before any compression). */
+	files: number,
+	bytes: number,
+	largestArchiveBytes: number,
+};
+
+/**
+ *  Archives of one rule (`None`: packed by the `archive` policy) whose paths
+ *  share a Shape, such as every `{run}/{group}.zip`.
+ */
+export type ArchiveSet_Serialize = {
+	rule: string | null,
+	shape: string,
+	archives: number,
+	/**  Members, and the sum of their sizes (before any compression). */
+	files: number,
+	bytes: number,
+	largestArchiveBytes: number,
+};
+
 /**  The Run a window attached to. */
 export type AttachedRun = {
 	runId: string,
 	/**  True when the Run has ended (its events are still replayed). */
 	finished: boolean,
+};
+
+/**  Files no rule selected, so they followed the Packaging Policy. */
+export type DefaultRouted = {
+	files: number,
+	bytes: number,
+	routedTo: RoutedTo,
+	/**  Sorted by shape. */
+	shapes: ShapeTally[],
 };
 
 export type Duration = {
@@ -140,6 +183,10 @@ export type ExitCode =
 /**  130: cancelled. */
 "cancelled";
 
+export type FileCount = {
+	files: number,
+};
+
 /**  The status of one file in a Run (GLOSSARY "File Outcome"). */
 export type FileOutcome = "pending" | "hashing" | "uploading" | "verifying" | "succeeded" | "failed" | "skipped" | "ignored";
 
@@ -149,52 +196,92 @@ export type PackagingPolicy = "upload" | "archive";
 /**  Coarse steps of a Run, reported in events and progress snapshots. */
 export type Phase = "starting" | "connecting" | "scanning" | "planning" | "uploading" | "verifying" | "manifest" | "finished";
 
+/**
+ *  A Packaging Profile as the Manifest records it: name, version and the
+ *  SHA-256 of its file.
+ */
 export type PlanProfile = {
 	name: string,
 	version: number,
 	sha256: string,
 };
 
-export type PlanRoute = "upload" | "keep" | "archive" | "ignore";
+/**  The Plan Summary of one Dry Run. */
+export type PlanSummary = PlanSummary_Serialize | PlanSummary_Deserialize;
 
-/**  A masked path pattern: no real names, digit runs as `#`. */
-export type PlanShape = {
-	shape: string,
-	route: PlanRoute,
-	files: number,
-	bytes: number,
-	/**  Matched no rule and fell to the Source's policy. */
+/**  The Plan Summary of one Dry Run. */
+export type PlanSummary_Deserialize = {
+	summaryVersion: number,
+	toolVersion: string,
+	/**  The Dry Run's start: the only timestamp in the summary. */
+	generatedAt: string,
+	/**  Sorted by Source name. */
+	sources: SourceSummary_Deserialize[],
+	/**  Sorted by Source, then kind, then shape. */
+	warnings: PlanWarning[],
+};
+
+/**  The Plan Summary of one Dry Run. */
+export type PlanSummary_Serialize = {
+	summaryVersion: number,
+	toolVersion: string,
+	/**  The Dry Run's start: the only timestamp in the summary. */
+	generatedAt: string,
+	/**  Sorted by Source name. */
+	sources: SourceSummary_Serialize[],
+	/**  Sorted by Source, then kind, then shape. */
+	warnings: PlanWarning[],
+};
+
+/**  A non-fatal finding; `--strict` makes any of them exit 1. */
+export type PlanWarning = 
+/**  Files planned into an Archive above the large-file threshold. */
+{ kind: "largeFiles"; source: string; thresholdMib: number; files: number; largestBytes: number; shapes: ShapeTally[] } | 
+/**
+ *  Archives that share their path with another object of the Source
+ *  (they would fail with `NameCollision`).
+ */
+{ kind: "nameCollision"; source: string; shape: string; archives: number };
+
+/**
+ *  One scanned file in the local per-file Report of a Dry Run. Real paths:
+ *  never exported, never part of the [`PlanSummary`].
+ */
+export type PlannedFile = PlannedFile_Serialize | PlannedFile_Deserialize;
+
+/**
+ *  One scanned file in the local per-file Report of a Dry Run. Real paths:
+ *  never exported, never part of the [`PlanSummary`].
+ */
+export type PlannedFile_Deserialize = {
+	/**  Source-relative path. */
+	path: string,
+	size: number,
+	route: PlannedRoute,
+	/**  The Source-relative path of the Archive it is packed into. */
+	archive?: string | null,
+	/**  No rule selected it; it followed the Packaging Policy. */
 	defaultRouted: boolean,
 };
 
-export type PlanSource = {
-	source: string,
-	policy: PackagingPolicy,
-	files: number,
-	bytes: number,
-	shapes: PlanShape[],
+/**
+ *  One scanned file in the local per-file Report of a Dry Run. Real paths:
+ *  never exported, never part of the [`PlanSummary`].
+ */
+export type PlannedFile_Serialize = {
+	/**  Source-relative path. */
+	path: string,
+	size: number,
+	route: PlannedRoute,
+	/**  The Source-relative path of the Archive it is packed into. */
+	archive: string | null,
+	/**  No rule selected it; it followed the Packaging Policy. */
+	defaultRouted: boolean,
 };
 
-export type PlanSummary = PlanSummary_Serialize | PlanSummary_Deserialize;
-
-export type PlanSummary_Deserialize = {
-	summaryVersion: number,
-	profile?: PlanProfile | null,
-	sources: PlanSource[],
-	warnings: PlanWarning[],
-};
-
-export type PlanSummary_Serialize = {
-	summaryVersion: number,
-	profile: PlanProfile | null,
-	sources: PlanSource[],
-	warnings: PlanWarning[],
-};
-
-export type PlanWarning = {
-	code: string,
-	message: string,
-};
+export type PlannedRoute = "ignored" | 
+/**  Uploaded individually (kept, or default-routed under `upload`). */
+"kept" | "archived";
 
 /**  One configuration problem, with the key path it concerns. */
 export type Problem = Problem_Serialize | Problem_Deserialize;
@@ -278,11 +365,22 @@ export type ProgressSnapshot_Serialize = {
 	totalSpeed: number | null,
 };
 
+/**  Where the policy sends default-routed files. */
+export type RoutedTo = "asIs" | "archive";
+
 /**  One `[[source.rules]]` entry (docs/spec/packaging.md). */
 export type Rule = Rule_Serialize | Rule_Deserialize;
 
 /**  `source.rules[].kind`. */
 export type RuleKind = "ignore" | "keep" | "archive";
+
+/**  What one named Archive rule packs. */
+export type RuleTally = {
+	rule: string,
+	archives: number,
+	files: number,
+	bytes: number,
+};
 
 /**  One `[[source.rules]]` entry (docs/spec/packaging.md). */
 export type Rule_Deserialize = {
@@ -336,7 +434,14 @@ path: string; members: number; bytes: number } |
  *  The session's key exchange, once connected. `post_quantum` is false
  *  for a classical exchange (see `sftp.key_exchange`).
  */
-{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source?: string | null; message: string } | { kind: "finished"; result: RunResult_Deserialize };
+{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source?: string | null; message: string } | 
+/**
+ *  Dry Run: one Source's per-file Report, with real paths. Local only:
+ *  never export it; the Plan Summary is what may leave the machine.
+ */
+{ kind: "sourcePlanned"; source: string; files: PlannedFile_Deserialize[] } | 
+/**  Dry Run: the masked Plan Summary of every planned Source. */
+{ kind: "planSummary"; summary: PlanSummary_Deserialize } | { kind: "finished"; result: RunResult_Deserialize };
 
 /**
  *  The lossless event stream: everything History and the Report need, never
@@ -361,14 +466,29 @@ path: string; members: number; bytes: number } |
  *  The session's key exchange, once connected. `post_quantum` is false
  *  for a classical exchange (see `sftp.key_exchange`).
  */
-{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source: string | null; message: string } | { kind: "finished"; result: RunResult_Serialize };
+{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source: string | null; message: string } | 
+/**
+ *  Dry Run: one Source's per-file Report, with real paths. Local only:
+ *  never export it; the Plan Summary is what may leave the machine.
+ */
+{ kind: "sourcePlanned"; source: string; files: PlannedFile_Serialize[] } | 
+/**  Dry Run: the masked Plan Summary of every planned Source. */
+{ kind: "planSummary"; summary: PlanSummary_Serialize } | { kind: "finished"; result: RunResult_Serialize };
 
 /**
- *  Dry Run, Scan and Retry are modes of a Run. `Upload` and `Retry` are
- *  implemented so far; the others end with [`ExitCode::ConfigError`] and a
- *  warning.
+ *  Dry Run, Scan and Retry are modes of a Run. `Scan` is not implemented
+ *  yet: it ends with [`ExitCode::ConfigError`] and a warning.
  */
-export type RunMode = { kind: "upload" } | { kind: "dryRun" } | { kind: "scan" } | 
+export type RunMode = { kind: "upload" } | 
+/**
+ *  Scan and plan only: never connects, needs no Secrets, uploads,
+ *  builds and records nothing (no Run History, no Upload State). Each
+ *  Source gives a [`RunEvent::SourcePlanned`] (the local per-file
+ *  Report), then one [`RunEvent::PlanSummary`] precedes `Finished`.
+ *  Plan warnings do not change the exit code (`--strict` is the
+ *  surface's choice: [`PlanSummary::has_warnings`]).
+ */
+{ kind: "dryRun" } | { kind: "scan" } | 
 /**
  *  Upload only the files that failed in the Run `retry_of`, over its
  *  Sources (narrowed by [`SourceSelection::Only`]). Needs the Upload
@@ -401,6 +521,61 @@ export type RunResult_Serialize = {
 
 /**  How bad a [`Problem`] is. Errors stop a Run (exit 2); warnings do not. */
 export type Severity = "error" | "warning";
+
+export type ShapeTally = {
+	shape: string,
+	files: number,
+	bytes: number,
+};
+
+/**  One Source's part of the summary. */
+export type SourceSummary = SourceSummary_Serialize | SourceSummary_Deserialize;
+
+/**  One Source's part of the summary. */
+export type SourceSummary_Deserialize = {
+	source: string,
+	policy: PackagingPolicy,
+	/**  The Packaging Profile the Source uses, if any. */
+	profile?: PlanProfile | null,
+	/**  Every scanned file, ignored ones included. */
+	files: number,
+	bytes: number,
+	/**  Files an Ignore rule (or ignore list) excluded: a count only. */
+	ignored: FileCount,
+	/**  Files a Keep rule uploads as-is (not the default-routed ones). */
+	kept: Tally,
+	/**
+	 *  Per named Archive rule (Source, profile and legacy `archive.rules`),
+	 *  sorted by name.
+	 */
+	rules: RuleTally[],
+	/**  Archives grouped by (rule, Shape of the Archive path), sorted. */
+	archiveSets: ArchiveSet_Deserialize[],
+	defaultRouted: DefaultRouted,
+};
+
+/**  One Source's part of the summary. */
+export type SourceSummary_Serialize = {
+	source: string,
+	policy: PackagingPolicy,
+	/**  The Packaging Profile the Source uses, if any. */
+	profile: PlanProfile | null,
+	/**  Every scanned file, ignored ones included. */
+	files: number,
+	bytes: number,
+	/**  Files an Ignore rule (or ignore list) excluded: a count only. */
+	ignored: FileCount,
+	/**  Files a Keep rule uploads as-is (not the default-routed ones). */
+	kept: Tally,
+	/**
+	 *  Per named Archive rule (Source, profile and legacy `archive.rules`),
+	 *  sorted by name.
+	 */
+	rules: RuleTally[],
+	/**  Archives grouped by (rule, Shape of the Archive path), sorted. */
+	archiveSets: ArchiveSet_Serialize[],
+	defaultRouted: DefaultRouted,
+};
 
 /**  `source.type`. */
 export type SourceType = "directory" | "s3";
@@ -455,6 +630,11 @@ export type StartRun_Serialize = {
 	mode: StartRunMode,
 	/**  The checked Sources; `None` means every enabled Source. */
 	sources: string[] | null,
+};
+
+export type Tally = {
+	files: number,
+	bytes: number,
 };
 
 /**  `ui.theme`. */

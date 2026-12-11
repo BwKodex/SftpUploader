@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 
 use crate::archive::{Plan, PlanFile, percent_encode};
 use crate::config::PackagingPolicy;
+use crate::manifest::ProfileInfo;
 use crate::mask::{GROUP_TOKEN, Masker, RUN_TOKEN};
 
 /// The `summaryVersion` written by this tool. Bump it when a field changes
@@ -28,12 +29,14 @@ const MIB: u64 = 1024 * 1024;
 
 /// The Plan Summary of one Dry Run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct PlanSummary {
     pub summary_version: u32,
     pub tool_version: String,
     /// The Dry Run's start: the only timestamp in the summary.
     #[serde(with = "time::serde::rfc3339")]
+    #[cfg_attr(feature = "specta", specta(type = String))]
     pub generated_at: OffsetDateTime,
     /// Sorted by Source name.
     pub sources: Vec<SourceSummary>,
@@ -43,10 +46,13 @@ pub struct PlanSummary {
 
 /// One Source's part of the summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct SourceSummary {
     pub source: String,
     pub policy: PackagingPolicy,
+    /// The Packaging Profile the Source uses, if any.
+    pub profile: Option<PlanProfile>,
     /// Every scanned file, ignored ones included.
     pub files: u64,
     pub bytes: u64,
@@ -62,13 +68,36 @@ pub struct SourceSummary {
     pub default_routed: DefaultRouted,
 }
 
+/// A Packaging Profile as the Manifest records it: name, version and the
+/// SHA-256 of its file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct PlanProfile {
+    pub name: String,
+    pub version: u64,
+    pub sha256: String,
+}
+
+impl From<&ProfileInfo> for PlanProfile {
+    fn from(info: &ProfileInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            version: info.version,
+            sha256: info.sha256.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct FileCount {
     pub files: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct Tally {
     pub files: u64,
@@ -77,6 +106,7 @@ pub struct Tally {
 
 /// What one named Archive rule packs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct RuleTally {
     pub rule: String,
@@ -88,6 +118,7 @@ pub struct RuleTally {
 /// Archives of one rule (`None`: packed by the `archive` policy) whose paths
 /// share a Shape, such as every `{run}/{group}.zip`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveSet {
     pub rule: Option<String>,
@@ -101,6 +132,7 @@ pub struct ArchiveSet {
 
 /// Files no rule selected, so they followed the Packaging Policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct DefaultRouted {
     pub files: u64,
@@ -112,6 +144,7 @@ pub struct DefaultRouted {
 
 /// Where the policy sends default-routed files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum RoutedTo {
     AsIs,
@@ -119,6 +152,7 @@ pub enum RoutedTo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ShapeTally {
     pub shape: String,
@@ -128,6 +162,7 @@ pub struct ShapeTally {
 
 /// A non-fatal finding; `--strict` makes any of them exit 1.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum PlanWarning {
     /// Files planned into an Archive above the large-file threshold.
@@ -163,6 +198,7 @@ impl PlanWarning {
 pub struct SourcePlan<'a> {
     pub source: &'a str,
     pub policy: PackagingPolicy,
+    pub profile: Option<&'a ProfileInfo>,
     /// The scanned files the plan's indices point into.
     pub files: &'a [PlanFile],
     pub plan: &'a Plan,
@@ -288,6 +324,7 @@ fn summarize(input: &SourcePlan<'_>) -> (SourceSummary, Vec<PlanWarning>) {
     let summary = SourceSummary {
         source: source.to_owned(),
         policy: input.policy,
+        profile: input.profile.map(PlanProfile::from),
         files: files.len() as u64,
         bytes: files.iter().map(|f| f.size).sum(),
         ignored: FileCount {
@@ -366,6 +403,7 @@ fn add_shape(shapes: &mut BTreeMap<String, ShapeTally>, shape: String, bytes: u6
 /// One scanned file in the local per-file Report of a Dry Run. Real paths:
 /// never exported, never part of the [`PlanSummary`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct PlannedFile {
     /// Source-relative path.
@@ -379,6 +417,7 @@ pub struct PlannedFile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum PlannedRoute {
     Ignored,

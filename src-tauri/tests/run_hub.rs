@@ -336,3 +336,25 @@ async fn a_broken_configuration_is_a_config_error() {
 
     assert_eq!(error.code, AppErrorCode::ConfigError);
 }
+
+#[tokio::test]
+async fn a_dry_run_leaves_its_plan_summary_for_latest_plan_summary() {
+    let w = World::new();
+    let hub = w.hub();
+    assert!(hub.latest_plan_summary().is_none());
+    let recorder = Arc::new(Recorder::default());
+    hub.start(
+        StartRun {
+            mode: StartRunMode::DryRun,
+            sources: None,
+        },
+        recorder.clone(),
+    )
+    .unwrap();
+    assert_eq!(recorder.result().await.exit_code, ExitCode::Ok);
+    assert_eq!(w.remote.connections(), 0);
+    let summary = hub.latest_plan_summary().expect("the Dry Run's summary");
+    let names: Vec<&str> = summary.sources.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    assert_eq!(summary.sources[0].files, 2);
+}

@@ -550,6 +550,7 @@ impl Run {
             summary.add_source(&SourcePlan {
                 source: &name,
                 policy: config.packaging_policy,
+                profile: self.packaging[&name].profile.as_ref(),
                 files: &plan_files,
                 plan: &plan,
                 masker: &masker,

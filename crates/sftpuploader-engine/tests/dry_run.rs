@@ -181,6 +181,13 @@ async fn the_summary_is_masked_with_the_profile_patterns_and_threshold() {
     assert!(text.contains("{run}/{group}/notes_<name>.txt"), "{text}");
     let names: Vec<&str> = summary.sources.iter().map(|s| s.source.as_str()).collect();
     assert_eq!(names, ["alpha", "beta"]);
+    let profile = summary.sources[0]
+        .profile
+        .as_ref()
+        .expect("alpha's profile");
+    assert_eq!((profile.name.as_str(), profile.version), ("cases", 1));
+    assert_eq!(profile.sha256.len(), 64);
+    assert!(summary.sources[1].profile.is_none());
     assert_eq!(
         summary.warnings,
         vec![PlanWarning::LargeFiles {
