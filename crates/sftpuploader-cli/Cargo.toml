@@ -25,7 +25,7 @@ scale-tests = ["sftpuploader-engine/scale-tests"]
 [dependencies]
 sftpuploader-core.workspace = true
 sftpuploader-engine.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 time.workspace = true
 rpassword.workspace = true
 zeroize.workspace = true
@@ -35,6 +35,9 @@ serde_json.workspace = true
 toml.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true
 
 [lints]
 workspace = true

@@ -559,6 +559,15 @@ impl Config {
         toml::from_str(text).map_err(|e| ConfigError(e.to_string()))
     }
 
+    /// The Data Directory: `state.path` (which `--data-dir` and
+    /// `SFTPUPLOADER_STATE__PATH` set) or the OS default.
+    pub fn data_dir(&self) -> PathBuf {
+        self.state
+            .path
+            .clone()
+            .unwrap_or_else(|| paths::default_data_dir(&|name| std::env::var(name).ok()))
+    }
+
     /// The Remote Path of a Source: `remote_root/<name>` by default; a
     /// relative `remote_path` is joined to the root, an absolute one is used
     /// as is. Placeholders such as `{date}` are not expanded yet.

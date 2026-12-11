@@ -30,10 +30,14 @@ fn a_headless_run_uploads_to_the_server_and_exits_0() {
         ),
     )
     .unwrap();
+    let data_dir = dir.path().join("state");
+    std::fs::create_dir(&data_dir).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_sftpuploader"))
         .args(["--headless", "--config"])
         .arg(&config)
+        .arg("--data-dir")
+        .arg(&data_dir)
         .env("SFTPUPLOADER_SFTP_PASSWORD", PASSWORD)
         .output()
         .expect("binary runs");

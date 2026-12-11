@@ -1,5 +1,6 @@
 //! The `sftpuploader` binary. Walking skeleton: `--version`, `--help`,
-//! `--validate-config`, a `--headless` Run and `--list-runs`, with
+//! `--validate-config`, a `--headless` Run, `--list-runs` and
+//! `--init-data-dir`, with
 //! `--config <path>`, `--data-dir <path>` and `--log-level <level>`; the full flag set (docs/spec/parity-and-cli.md) comes
 //! with the CLI ticket.
 
@@ -13,13 +14,12 @@ use sftpuploader_engine::clock::SystemClock;
 use sftpuploader_engine::secrets::LayeredSecrets;
 use sftpuploader_engine::sftp::SftpRemote;
 use sftpuploader_engine::source::DefaultSourceFactory;
-use sftpuploader_engine::state::default_data_dir;
 
 /// Configuration or environment error (docs/spec/parity-and-cli.md).
 const EXIT_CONFIG: u8 = 2;
 const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
-                     [--headless | --validate-config | --list-runs | --list-secrets \
-                     | --set-secret <name> | --clear-secret <name>] \
+                     [--headless | --validate-config | --list-runs | --init-data-dir \
+                     | --list-secrets | --set-secret <name> | --clear-secret <name>] \
                      [--config <path>] [--data-dir <path>] [--log-level <level>]";
 
 /// The flags the walking skeleton understands (the CLI ticket replaces this).
@@ -28,6 +28,7 @@ struct Args {
     headless: bool,
     validate_config: bool,
     list_runs: bool,
+    init_data_dir: bool,
     list_secrets: bool,
     set_secret: Option<String>,
     clear_secret: Option<String>,
@@ -45,6 +46,7 @@ fn parse(args: &[String]) -> Option<Args> {
             "--headless" => parsed.headless = true,
             "--validate-config" => parsed.validate_config = true,
             "--list-runs" => parsed.list_runs = true,
+            "--init-data-dir" => parsed.init_data_dir = true,
             "--list-secrets" => parsed.list_secrets = true,
             // The value never comes from argv: only the name follows.
             "--set-secret" => parsed.set_secret = Some(iter.next()?.clone()),
@@ -59,6 +61,7 @@ fn parse(args: &[String]) -> Option<Args> {
         parsed.headless,
         parsed.validate_config,
         parsed.list_runs,
+        parsed.init_data_dir,
         parsed.list_secrets,
         parsed.set_secret.is_some(),
         parsed.clear_secret.is_some(),
@@ -105,64 +108,30 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_CONFIG);
     };
-    if parsed.list_runs {
-        return ExitCode::from(sftpuploader_cli::list_runs(
-            &parsed.data_dir.clone().unwrap_or_else(default_data_dir),
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr().lock(),
-        ));
-    }
     let inputs = parsed.config_inputs();
     if let Some(code) = secrets_action(&parsed, &inputs) {
         return ExitCode::from(code);
     }
-    if parsed.validate_config {
-        ExitCode::from(sftpuploader_cli::validate_config(
-            &inputs,
-            &mut std::io::stdout().lock(),
-        ))
+    let (stdout, stderr) = (&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
+    let code = if parsed.list_runs {
+        sftpuploader_cli::list_runs_with(&inputs, stdout, stderr)
+    } else if parsed.init_data_dir {
+        sftpuploader_cli::init_data_dir(&inputs, stdout, stderr)
+    } else if parsed.validate_config {
+        sftpuploader_cli::validate_config(&inputs, stdout)
     } else {
-        headless(&inputs, parsed.data_dir)
-    }
+        sftpuploader_cli::run_headless_shared(&inputs, deps(), stdout, stderr)
+    };
+    ExitCode::from(code)
 }
 
-fn headless(inputs: &ConfigInputs, data_dir: Option<PathBuf>) -> ExitCode {
-    // An explicit Data Directory must exist. The default one is created by
-    // an administrator (`--init-data-dir`, ticket #26); until it exists a Run
-    // keeps no Upload State and uploads every file.
-    let data_dir = match data_dir {
-        Some(dir) if !dir.is_dir() => {
-            eprintln!("sftpuploader: no Data Directory at {}", dir.display());
-            return ExitCode::from(EXIT_CONFIG);
-        }
-        Some(dir) => Some(dir),
-        None => {
-            let dir = default_data_dir();
-            if dir.is_dir() {
-                Some(dir)
-            } else {
-                eprintln!(
-                    "warning: no Data Directory at {}; this Run keeps no Upload State",
-                    dir.display()
-                );
-                None
-            }
-        }
-    };
-    let deps = EngineDeps {
+fn deps() -> EngineDeps {
+    EngineDeps {
         remote: Arc::new(SftpRemote::new()),
         sources: Arc::new(DefaultSourceFactory),
         clock: Arc::new(SystemClock),
         secrets: Arc::new(LayeredSecrets::from_process().0),
-    };
-    let code = sftpuploader_cli::run_headless_with(
-        inputs,
-        deps,
-        data_dir.as_deref(),
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
-    );
-    ExitCode::from(code)
+    }
 }
 
 /// `--set-secret`, `--clear-secret` or `--list-secrets`; None for other actions.

@@ -28,7 +28,7 @@ fn a_new_database_is_created_in_wal_mode_at_the_current_schema_version() {
         .unwrap();
     assert_eq!(mode, "wal");
     assert_eq!(version, StateStore::SCHEMA_VERSION);
-    assert_eq!(StateStore::SCHEMA_VERSION, 1);
+    assert_eq!(StateStore::SCHEMA_VERSION, 2);
 }
 
 #[test]

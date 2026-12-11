@@ -7,6 +7,7 @@
 
 mod archives;
 pub mod clock;
+pub mod data_dir;
 pub mod fakes;
 mod hashing;
 mod meter;
