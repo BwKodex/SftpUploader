@@ -1,6 +1,6 @@
 // PROTOTYPE shared content panels (the secondary screens). Variants decide WHERE they appear (page, tab, drawer).
 import { useState } from "react";
-import { mock, useStore, plan as lastPlan } from "./mock";
+import { mock, useStore, plan as lastPlan, fileRows } from "./mock";
 import type * as C from "./contract";
 
 export const fmtBytes = (n: number) => (n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " GiB" : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MiB" : (n / 1024).toFixed(0) + " KiB");
@@ -24,6 +24,29 @@ export function UploadingNowCard({ p }: { p: C.ProgressSnapshot }) {
   );
 }
 
+export function FileProgressTable() {
+  const run = useStore((s) => s.run); const [open, setOpen] = useState<Record<string, boolean>>({}); const [onlyFailed, setOnlyFailed] = useState(false);
+  if (!run?.progress) return <div className="card muted">Per-file progress appears here while a run is active.</div>;
+  const rows = fileRows(run.progress, !!run.outcome).filter((r) => !onlyFailed || r.status === "failed");
+  const groups = new Map<string, C.FileProgress[]>();
+  rows.forEach((r) => { const k = `${r.source} · ${r.archive ?? "(uploaded as-is)"}`; groups.set(k, [...(groups.get(k) ?? []), r]); });
+  const kind = (s: string) => (s === "failed" ? "bad" : s === "uploaded" ? "good" : s === "uploading" ? "" : s === "queued" ? "" : "warn");
+  return (
+    <div className="card"><div className="row"><b>Files</b><label className="row"><input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} /> failed only</label>
+      <button onClick={() => setOpen(Object.fromEntries([...groups.keys()].map((k) => [k, true])))}>Expand all</button><button onClick={() => setOpen({})}>Collapse all</button></div>
+      <table><tbody>{[...groups.entries()].map(([k, fs]) => {
+        const done = fs.filter((f) => f.status === "uploaded").length, bad = fs.filter((f) => f.status === "failed").length, isOpen = !!open[k];
+        return (<>
+          <tr key={k} className="grp" onClick={() => setOpen({ ...open, [k]: !isOpen })}><td>{isOpen ? "▾" : "▸"} <b>{k}</b></td><td>{done}/{fs.length} files</td><td style={{ width: "30%" }}><Bar v={done} max={fs.length} /></td><td>{bad > 0 && <Badge kind="bad">{bad} failed</Badge>}</td></tr>
+          {isOpen && fs.map((f) => (<tr key={f.path + f.source}><td className="mono indent">{f.path}</td><td><Badge kind={kind(f.status)}>{f.status}</Badge></td><td><Bar v={f.bytesDone} max={f.bytesTotal} /></td><td className="muted">{fmtBytes(f.bytesTotal)} {f.error}</td></tr>))}</>);
+      })}</tbody></table></div>);
+}
+
+export function ThemeToggle() {
+  const t = useStore((s) => s.theme);
+  return <button onClick={() => mock.setTheme(t === "dark" ? "light" : "dark")} title="Theme (saved as a User Override: ui.theme)">{t === "dark" ? "☾ Dark" : "☀ Light"}</button>;
+}
+
 export function RunButtons() {
   const run = useStore((s) => s.run);
   const busy = !!run && !run.outcome;
@@ -43,17 +66,18 @@ export function RunLog() {
 }
 
 export function HistoryPanel() {
-  const hist = useStore((s) => s.history);
+  const hist = useStore((s) => s.history); const busy = useStore((s) => !!s.run && !s.run.outcome);
   const [open, setOpen] = useState<string | null>("r-0411");
   const [filter, setFilter] = useState<string>("all");
   return (
     <div>
       <h2>History</h2>
-      <table><thead><tr><th>Started</th><th>Mode</th><th>By</th><th>Outcome</th><th>Uploaded</th><th>Failed</th><th>Size</th></tr></thead>
+      <table><thead><tr><th>Started</th><th>Mode</th><th>By</th><th>Outcome</th><th>Uploaded</th><th>Failed</th><th>Size</th><th></th></tr></thead>
         <tbody>{hist.map((r) => (
           <tr key={r.runId} className={open === r.runId ? "sel" : ""} onClick={() => setOpen(open === r.runId ? null : r.runId)}>
             <td>{r.startedAt}</td><td>{r.mode}</td><td>{r.trigger}</td><td><Badge kind={outcomeKind(r.outcome)}>{r.outcome}</Badge></td>
-            <td>{r.totals.uploaded.toLocaleString()}</td><td>{r.totals.failed}</td><td>{fmtBytes(r.totals.bytes)}</td></tr>))}</tbody></table>
+            <td>{r.totals.uploaded.toLocaleString()}</td><td>{r.totals.failed}</td><td>{fmtBytes(r.totals.bytes)}</td>
+            <td>{r.mode === "upload" && r.totals.failed > 0 && <button className="primary" disabled={busy} onClick={(e) => { e.stopPropagation(); mock.retry(r.runId); }}>Retry {r.totals.failed} failed</button>}</td></tr>))}</tbody></table>
       {open && (<div className="card"><div className="row"><b>Files in {open}</b>
         {["all", "failed", "tooRecent", "uploaded"].map((f) => <button key={f} className={filter === f ? "on" : ""} onClick={() => setFilter(f)}>{f}</button>)}
         <span className="muted">(local Report — never leaves this machine)</span></div>

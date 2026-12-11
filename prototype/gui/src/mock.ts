@@ -5,7 +5,9 @@ import type * as C from "./contract";
 const MiB = 1024 * 1024;
 const SOURCES = ["scanner-a", "scanner-b", "exports"];
 
+export type Theme = "dark" | "light";
 export interface Store {
+  theme: Theme;
   run: { id: string; mode: C.RunMode; log: string[]; progress: C.ProgressSnapshot | null; outcome: C.RunOutcome | null;
     hostPrompt: C.RunEvent | null; plan: C.PlanSummary | null; warnings: string[] } | null;
   history: C.RunSummary[];
@@ -33,6 +35,7 @@ export const plan: C.PlanSummary = {
 const lock = (key: string, value: unknown, layer: C.Layer, locked = false, why?: string): C.SettingView => ({ key, value, layer, locked, lockedReason: why });
 
 let store: Store = {
+  theme: "dark",
   run: null,
   history: [
     { runId: "r-0412", startedAt: "2026-12-10 02:00", mode: "upload", outcome: "ok", totals: { uploaded: 18612, skipped: 0, failed: 0, tooRecent: 12, bytes: 42_000 * MiB, durationSec: 2710 }, sources: SOURCES, trigger: "scheduler" },
@@ -67,12 +70,27 @@ export const getStore = () => store;
 let timer: number | undefined;
 const note = (line: string) => { if (store.run) store.run.log = [...store.run.log.slice(-200), line]; };
 
+const SAMPLE: { source: string; archive?: string; path: string; size: number }[] = [
+  ...[1,2,3,4,5,6,7,8].map((i) => ({ source: "scanner-a", archive: "2026-12-11/batch-0042.zip", path: `0042/IMG_${100+i}.tif`, size: 10 * MiB })),
+  { source: "scanner-a", path: "0042/index.xml", size: 12_000 },
+  ...[1,2,3,4,5,6].map((i) => ({ source: "scanner-b", archive: "2026-12-11/batch-0043.zip", path: `0043/IMG_${200+i}.tif`, size: 11 * MiB })),
+  { source: "exports", path: "report_77.csv", size: 3 * MiB }, { source: "exports", path: "dump.bin", size: 800 * MiB } ];
+export function fileRows(p: C.ProgressSnapshot | null, finished: boolean): C.FileProgress[] {
+  const frac = !p ? 0 : p.bytesTotal ? p.bytesDone / p.bytesTotal : 0; const n = SAMPLE.length; const cur = frac * n;
+  return SAMPLE.map((f, i) => {
+    const failed = (i === 5 || i === 11) && cur > i + 1;
+    const status: C.FileProgress["status"] = failed ? "failed" : cur >= i + 1 || finished ? "uploaded" : cur > i ? "uploading" : "queued";
+    const done = status === "uploaded" ? f.size : status === "uploading" ? f.size * (cur - i) : 0;
+    return { ...f, bytesDone: done, bytesTotal: f.size, status, error: failed ? "timeout after 5 attempts" : undefined };
+  });
+}
 export const mock = {
+  retry(runId: string) { this.start({ mode: "upload", sources: "all", retryOf: runId }); },
   start(req: C.RunRequest) {
     if (store.run && !store.run.outcome) return;
     const id = `r-${Math.floor(Math.random() * 9000 + 1000)}`;
     const names = ["IMG_00412.tif", "IMG_00413.tif", "index.xml", "report_77.csv", "dump.bin"];
-    store.run = { id, mode: req.mode, log: [`started ${req.mode}`, "kex: mlkem768x25519-sha256 (post-quantum)"], progress: null, outcome: null, hostPrompt: null, plan: null, warnings: [] };
+    store.run = { id, mode: req.mode, log: [`started ${req.mode}${req.retryOf ? ` (retry of ${req.retryOf}: failed files only)` : ""}`, "kex: mlkem768x25519-sha256 (post-quantum)"], progress: null, outcome: null, hostPrompt: null, plan: null, warnings: [] };
     const phases: C.Phase[] = ["connecting", "scanning", "planning", "uploading", "verifying", "manifest", "finishing"];
     let t = 0; const total = 18_472, bytesTotal = 42_100 * MiB;
     emit();
@@ -103,6 +121,7 @@ export const mock = {
     }, 250);
   },
   cancel() { clearInterval(timer); if (store.run && !store.run.outcome) { store.run.outcome = "cancelled"; note("cancelled (exit 130)"); emit(); } },
+  setTheme(t: Theme) { store.theme = t; emit(); },
   dismiss() { if (store.run?.outcome) { store.run = null; emit(); } },
   setSecret(name: string, set: boolean) { store.secrets = store.secrets.map((s) => (s.name === name ? { ...s, set } : s)); emit(); },
   setSetting(key: string, value: unknown) { store.config = { ...store.config, settings: store.config.settings.map((s) => (s.key === key && !s.locked ? { ...s, value, layer: "user" } : s)) }; emit(); },

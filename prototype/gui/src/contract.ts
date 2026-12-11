@@ -17,6 +17,7 @@ export interface RunRequest {
   sources: SourceName[] | "all";
   sourcePathOverrides?: Record<SourceName, string>; // Dry Run only
   strict?: boolean;                                   // Dry Run: warnings fail
+  retryOf?: RunId;                                    // retry: only files that failed in that Run (same Sources)
 }
 export type RunOutcome = "ok" | "someFailed" | "cancelled" | "connectFailed" | "lockHeld" | "configError";
 export const EXIT_CODE: Record<RunOutcome, number> = { ok: 0, someFailed: 1, configError: 2, connectFailed: 3, lockHeld: 4, cancelled: 130 };
@@ -35,6 +36,9 @@ export type RunEvent =
   | { kind: "warning"; code: string; message: string }
   | { kind: "planReady"; summary: PlanSummary }          // Dry Run only
   | { kind: "finished"; outcome: RunOutcome; totals: Totals };
+
+// One row of the per-file progress table (Upload view, expandable per Source / Archive).
+export interface FileProgress { source: SourceName; path: string; archive?: string; status: "queued" | "uploading" | "uploaded" | "skipped" | "failed" | "tooRecent"; bytesDone: number; bytesTotal: number; error?: string }
 
 // Lossy, latest-wins. Drives the "uploading now" card and the run strip.
 export interface ProgressSnapshot {
@@ -88,13 +92,18 @@ export interface Channel<T> { onmessage: (m: T) => void }
 export interface Commands {
   // run
   start_run(req: RunRequest, events: Channel<RunEvent>, progress: Channel<ProgressSnapshot>): Promise<RunId>;
+  retry_failed(runId: RunId, events: Channel<RunEvent>, progress: Channel<ProgressSnapshot>): Promise<RunId>; // History button; = start_run with retryOf
   cancel_run(runId: RunId): Promise<void>;
   confirm_host_key(runId: RunId, accept: boolean): Promise<void>;   // answers a hostKeyPrompt event
   active_run(): Promise<{ runId: RunId; latest: ProgressSnapshot } | null>; // re-attach after window reload
+  // per-file table: live rows for the active Run (poll ~1 Hz while expanded) or stored rows for a finished one
+  list_file_progress(runId: RunId, filter: { source?: SourceName; status?: FileProgress["status"]; text?: string }, cursor?: string): Promise<Page<FileProgress>>;
   // history
   list_runs(cursor?: string): Promise<Page<RunSummary>>;
   list_run_files(runId: RunId, filter: { status?: FileRow["status"]; text?: string }, cursor?: string): Promise<Page<FileRow>>;
   export_plan_summary(runId: RunId, path: string): Promise<void>;
+  // plan: the latest Plan Summary (from a Dry Run) is fetched for the Upload view's Plan section
+  latest_plan_summary(): Promise<{ runId: RunId; summary: PlanSummary } | null>;
   // config
   get_config(): Promise<ConfigView>;
   validate_config(): Promise<ValidationReport>;
