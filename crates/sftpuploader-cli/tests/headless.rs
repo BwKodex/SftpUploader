@@ -37,10 +37,15 @@ fn toml_string(path: &Path) -> String {
 
 #[test]
 fn a_headless_run_prints_only_the_summary_line_and_exits_0() {
-    let (_dir, config) = fixture();
+    let (dir, config) = fixture();
+    // A Run needs a Data Directory (its run lock and Upload State).
+    let data_dir = dir.path().join("state");
+    std::fs::create_dir(&data_dir).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_sftpuploader"))
         .args(["--headless", "--config"])
         .arg(&config)
+        .arg("--data-dir")
+        .arg(&data_dir)
         .output()
         .expect("binary runs");
 

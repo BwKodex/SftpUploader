@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use sftpuploader_core::config::{Config, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
@@ -18,10 +19,13 @@ use sftpuploader_core::manifest::{
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
+use crate::data_dir::{account_name, staging_area};
 use crate::hashing::HashingReader;
 use crate::meter::Meter;
+use crate::remote::RemoteErrorKind;
 use crate::remote::{AckedBytes, RemoteError, RemoteSession};
 use crate::run::{
     EngineDeps, Phase, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest, RunResult,
@@ -29,7 +33,8 @@ use crate::run::{
 };
 use crate::source::{Source, SourceFile};
 use crate::state::{
-    FileKey, FileState, RunFileRecord, RunRecord, RunStatus, StateError, StateStore, StoredKind,
+    FileKey, FileState, InFlight, RunFileRecord, RunRecord, RunStatus, StateError, StateStore,
+    StoredKind,
 };
 
 pub(crate) struct RunContext {
@@ -58,6 +63,10 @@ struct Run {
     totals: Totals,
     tool_file_failed: bool,
     state: Option<StateStore>,
+    /// In-flight files of ended Runs, to clean up once connected.
+    leftovers: Vec<(RunId, InFlight)>,
+    /// The heartbeat and cancel-request poll, while the Run lasts.
+    watch: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// What the plan decided for one listed file.
@@ -81,6 +90,8 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         totals: Totals::default(),
         tool_file_failed: false,
         state: ctx.state,
+        leftovers: Vec::new(),
+        watch: None,
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -88,6 +99,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         at: run.started_at,
     });
     run.begin_history().await;
+    run.start_watch();
 
     let exit_code = match run.execute(&request.sources).await {
         Ok(()) if run.totals.failed > 0 || run.tool_file_failed => ExitCode::SomeFailed,
@@ -95,6 +107,9 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         Err(Stop::Exit(code)) => code,
     };
 
+    if let Some(watch) = run.watch.take() {
+        watch.abort();
+    }
     run.meter.finish();
     let result = RunResult {
         run_id: run.run_id,
@@ -135,13 +150,18 @@ impl Run {
         });
     }
 
-    /// Prunes Run History past its retention, then records this Run.
-    async fn begin_history(&self) {
-        let Some(state) = &self.state else { return };
+    /// Prunes Run History past its retention, recovers Abandoned Runs, then
+    /// records this Run. Surfaces hold the run lock while a Run lasts, so no
+    /// other Run of this Data Directory is alive.
+    async fn begin_history(&mut self) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
         let cutoff = self.started_at - state.history_retention();
         if let Err(e) = state.prune_history(cutoff).await {
             self.warn(None, format!("cannot prune the Run History: {e}"));
         }
+        self.recover(&state).await;
         let (mode, retry_of) = match self.mode {
             RunMode::Upload => ("upload", None),
             RunMode::DryRun => ("dryRun", None),
@@ -160,6 +180,116 @@ impl Run {
             exit_code: None,
             totals: Totals::default(),
         });
+    }
+
+    /// Marks Runs with a stale heartbeat Abandoned and removes their Staging
+    /// Areas; their leftover partial files are removed once connected.
+    async fn recover(&mut self, state: &StateStore) {
+        let stale_after = Duration::from_secs(self.config.state.stale_after_seconds.max(1));
+        let recovery = match state
+            .recover_abandoned(self.started_at, stale_after, self.run_id)
+            .await
+        {
+            Ok(recovery) => recovery,
+            Err(e) => {
+                self.warn(None, format!("cannot recover abandoned Runs: {e}"));
+                return;
+            }
+        };
+        for run_id in &recovery.abandoned {
+            self.warn(
+                None,
+                format!(
+                    "Run {run_id} stopped without finishing; marked Abandoned, its \
+                     unfinished files will be uploaded again"
+                ),
+            );
+            if let Some(data_dir) = state.path().parent() {
+                let staging = staging_area(data_dir, *run_id);
+                match std::fs::remove_dir_all(&staging) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => self.warn(
+                        None,
+                        format!("cannot remove the Staging Area {}: {e}", staging.display()),
+                    ),
+                }
+            }
+        }
+        self.leftovers = recovery.leftovers;
+    }
+
+    /// Keeps the heartbeat fresh and polls for a cancel request from another
+    /// process (`state.heartbeat_seconds`, `state.cancel_poll_seconds`).
+    fn start_watch(&mut self) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let beat_every = Duration::from_secs(self.config.state.heartbeat_seconds.max(1));
+        let poll_every = Duration::from_secs(self.config.state.cancel_poll_seconds.max(1));
+        let (run_id, clock, cancel, events) = (
+            self.run_id,
+            self.deps.clock.clone(),
+            self.cancel.clone(),
+            self.events.clone(),
+        );
+        self.watch = Some(tokio::spawn(async move {
+            let now = tokio::time::Instant::now();
+            let mut beat = tokio::time::interval_at(now + beat_every, beat_every);
+            let mut poll = tokio::time::interval_at(now + poll_every, poll_every);
+            beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = beat.tick() => state.record_heartbeat(run_id, clock.now()),
+                    _ = poll.tick() => {
+                        let reader = state.clone();
+                        let asked = tokio::task::spawn_blocking(move || {
+                            reader.cancel_requested(run_id)
+                        })
+                        .await;
+                        if let Ok(Ok(true)) = asked {
+                            let _ = events.send(RunEvent::Warning {
+                                source: None,
+                                message: "cancel requested by another process".to_owned(),
+                            });
+                            cancel.cancel();
+                            return;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Removes the partial files ended Runs left on this Destination. Best
+    /// effort: a write-only account may be unable to delete them.
+    async fn clean_leftovers(&mut self, session: &mut dyn RemoteSession) {
+        let destination = self.destination();
+        for (run_id, file) in std::mem::take(&mut self.leftovers) {
+            let Some(partial) = file
+                .partial_path
+                .filter(|_| file.destination == destination)
+            else {
+                continue;
+            };
+            match session.delete(&partial).await {
+                Ok(()) => {}
+                Err(e) if e.kind == RemoteErrorKind::NotFound => {}
+                Err(e) => self.warn(
+                    Some(&file.source),
+                    format!("cannot remove the partial file {partial} left by Run {run_id}: {e}"),
+                ),
+            }
+        }
+    }
+
+    fn destination(&self) -> String {
+        format!(
+            "{}:{}",
+            self.config.sftp.host.as_deref().unwrap_or_default(),
+            self.config.sftp.port
+        )
     }
 
     /// Records how the Run ended and commits everything still queued.
@@ -224,6 +354,7 @@ impl Run {
                 Stop::Exit(ExitCode::ConnectFailed)
             })?,
         };
+        self.clean_leftovers(session.as_mut()).await;
 
         for (config, source) in sources {
             self.check_cancelled()?;
@@ -316,6 +447,20 @@ impl Run {
                 bytes_sent: None,
                 upload_time: None,
             });
+            if let Some(state) = &self.state {
+                let target = join_remote(&remote_dir, &file.relative_path);
+                state.record_in_flight(
+                    self.run_id,
+                    &InFlight {
+                        destination: self.destination(),
+                        source: name.to_owned(),
+                        relative_path: file.relative_path.clone(),
+                        partial_path: (self.config.sftp.upload_strategy
+                            == UploadStrategy::PartThenRename)
+                            .then(|| format!("{target}.part")),
+                    },
+                );
+            }
             let acked = Arc::new(AckedBytes::new());
             let transfer = self
                 .meter
@@ -351,6 +496,7 @@ impl Run {
                         upload_time: Some(upload_time),
                     });
                     if let Some(state) = &self.state {
+                        state.clear_in_flight(self.run_id, name, &file.relative_path);
                         state.record_file(
                             &self.file_key(name, &remote_dir, &file.relative_path),
                             &FileState {
@@ -429,11 +575,7 @@ impl Run {
 
     fn file_key(&self, source: &str, remote_dir: &str, relative_path: &str) -> FileKey {
         FileKey {
-            destination: format!(
-                "{}:{}",
-                self.config.sftp.host.as_deref().unwrap_or_default(),
-                self.config.sftp.port
-            ),
+            destination: self.destination(),
             remote_path: remote_dir.to_owned(),
             source: source.to_owned(),
             relative_path: relative_path.to_owned(),
@@ -657,12 +799,4 @@ fn stored_node(file: &SourceFile, stored: &FileState) -> ManifestNode {
     );
     node.direct_upload = stored.direct_upload;
     node
-}
-
-/// The account starting the Run, for the Run History.
-fn account_name() -> String {
-    ["USER", "USERNAME", "LOGNAME"]
-        .iter()
-        .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "unknown".to_owned())
 }

@@ -43,6 +43,7 @@ zeroize = "1"
 gethostname = "1"
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+nix = { version = "0.32", default-features = false, features = ["user", "fs"] }
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"

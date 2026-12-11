@@ -6,6 +6,7 @@
 //! and [`secrets::SecretProvider`]. [`fakes`] has an in-memory adapter for each.
 
 pub mod clock;
+pub mod data_dir;
 pub mod fakes;
 mod hashing;
 mod meter;
