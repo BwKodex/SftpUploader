@@ -1,12 +1,15 @@
 //! The real [`Remote`]: SSH and SFTP over `russh` + `russh-sftp`
 //! (docs/spec/sftp-and-security.md).
 //!
-//! - Host keys are pinned by `sftp.host_key_fingerprint` (`SHA256:<base64>`)
-//!   and checked during key exchange, before any credential is sent. Without
-//!   a pin the connection is refused and the error names the fingerprint the
-//!   server presented.
-//! - Password authentication, the password coming from the
-//!   [`SecretProvider`] under [`names::SFTP_PASSWORD`].
+//! - Host keys are pinned by `sftp.host_key_fingerprint` (`SHA256:<base64>`
+//!   or the legacy `MD5:aa:bb:...`) and checked during key exchange, before
+//!   any credential is sent. Without a pin the connection is refused and the
+//!   error names the fingerprint the server presented.
+//! - Password authentication ([`names::SFTP_PASSWORD`]) or a private key
+//!   (`sftp.private_key_path`, passphrase [`names::SFTP_KEY_PASSPHRASE`];
+//!   see [`decode_private_key`] for the formats).
+//! - Without `posix-rename@openssh.com` a replacing rename falls back to
+//!   RENAME, then REMOVE + RENAME (not atomic).
 //! - Uploads pipeline writes through `RawSftpSession::write_nowait` with at
 //!   most [`IN_FLIGHT_WRITES`] unacknowledged requests. Bytes are reported
 //!   to [`AckedBytes`] only once the server acknowledged them, in order, so
