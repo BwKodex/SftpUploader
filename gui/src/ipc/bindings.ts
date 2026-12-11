@@ -159,6 +159,28 @@ export type ActiveTransfer_Serialize = {
 	speed: number | null,
 };
 
+/**  `{ action = "none"|"move", path, bucket, prefix }`. */
+export type AfterUploadAction = AfterUploadAction_Serialize | AfterUploadAction_Deserialize;
+
+/**  `{ action = "none"|"move", path, bucket, prefix }`. */
+export type AfterUploadAction_Deserialize = {
+	action?: AfterUploadKind,
+	path?: string | null,
+	bucket?: string | null,
+	prefix?: string | null,
+};
+
+/**  `{ action = "none"|"move", path, bucket, prefix }`. */
+export type AfterUploadAction_Serialize = {
+	action: AfterUploadKind,
+	path: string | null,
+	bucket: string | null,
+	prefix: string | null,
+};
+
+/**  `after_upload.*.action`. */
+export type AfterUploadKind = "none" | "move";
+
 /**  The error every command returns. */
 export type AppError = {
 	code: AppErrorCode,

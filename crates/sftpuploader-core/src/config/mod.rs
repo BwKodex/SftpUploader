@@ -257,6 +257,7 @@ pub struct AfterUploadConfig {
 
 /// `{ action = "none"|"move", path, bucket, prefix }`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(deny_unknown_fields, default)]
 pub struct AfterUploadAction {
     pub action: AfterUploadKind,

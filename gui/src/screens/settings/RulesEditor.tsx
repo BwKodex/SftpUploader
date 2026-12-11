@@ -1,7 +1,7 @@
 // The rule editor: Ignore, Keep and Archive rules with the live pattern
 // check. A Source's rules concatenate: the machine's first (editable only
 // when the Machine Config is writable), then the user's own.
-import type { Layer, RuleKind, SettingView_Serialize, Value } from "../../ipc/bindings";
+import type { Layer, RuleKind, Rule_Deserialize as Rule, SettingView_Serialize, Value } from "../../ipc/bindings";
 import { Tip } from "../../ui/Tip";
 import type { Draft } from "./draft";
 import { itemsOf, setItems } from "./draft";
@@ -13,14 +13,8 @@ export const RULE_HELP: Record<RuleKind, string> = {
   archive: "Archive: matching files are packed into zip Archives; the rule name fills {rule} in the Archive name.",
 };
 
-export interface RuleValue {
-  kind: RuleKind;
-  pattern: string;
-  name?: string | null;
-  companion?: string | null;
-}
-
-export function asRule(v: Value): RuleValue {
+/** A saved rule item (JSON from the settings view) as the generated type. */
+export function asRule(v: Value): Rule {
   const o = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, Value>;
   return {
     kind: (o.kind as RuleKind) ?? "ignore",
@@ -31,8 +25,8 @@ export function asRule(v: Value): RuleValue {
 }
 
 /** A rule as TOML wants it: no empty optional fields. */
-export function ruleValue(r: RuleValue): Value {
-  const out: Record<string, Value> = { kind: r.kind, pattern: r.pattern };
+export function cleanRule(r: Rule): Rule {
+  const out: Rule = { kind: r.kind, pattern: r.pattern };
   if (r.kind === "archive" && r.name) out.name = r.name;
   if (r.kind === "keep" && r.companion) out.companion = r.companion;
   return out;
@@ -47,12 +41,12 @@ export function RuleList({
   onChange,
 }: {
   label: string;
-  rules: RuleValue[];
+  rules: Rule[];
   editable: boolean;
   source: string | null;
-  onChange(rules: RuleValue[]): void;
+  onChange(rules: Rule[]): void;
 }) {
-  const update = (i: number, patch: Partial<RuleValue>) => onChange(rules.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const update = (i: number, patch: Partial<Rule>) => onChange(rules.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   return (
     <div className="rulelist" role="group" aria-label={label}>
       <div className="small muted">{label}</div>
@@ -119,7 +113,7 @@ export function SourceRules({
     return <div className="muted small">Rules are locked by {setting.lockedBy ?? "the environment"}.</div>;
   }
   const list = (layer: Layer) => itemsOf(setting, layer, draft).map(asRule);
-  const change = (layer: Layer) => (rules: RuleValue[]) => onDraft(setItems(draft, layer, setting.key, rules.map(ruleValue)));
+  const change = (layer: Layer) => (rules: Rule[]) => onDraft(setItems(draft, layer, setting.key, rules.map(cleanRule)));
   const machine = list("machine");
   return (
     <div className="card rules">

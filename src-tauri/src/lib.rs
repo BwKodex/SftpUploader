@@ -433,6 +433,8 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             app_ready,
         ])
         .typ::<InternalError>()
+        // The value of `source[...].after_upload.*` settings.
+        .typ::<sftpuploader_core::config::AfterUploadAction>()
         // Byte and file counts stay far below 2^53.
         .dangerously_cast_bigints_to_number()
 }

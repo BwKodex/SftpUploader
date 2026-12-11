@@ -9,7 +9,7 @@ import { asAppError } from "../../run/RunContext";
 import { Tip } from "../../ui/Tip";
 import type { Draft } from "./draft";
 import { PatternCheckLine } from "./fields";
-import { RuleList, asRule, ruleValue } from "./RulesEditor";
+import { RuleList, cleanRule } from "./RulesEditor";
 
 const NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 
@@ -220,10 +220,10 @@ export function ProfilesSection({
           </div>
           <RuleList
             label="Profile rules"
-            rules={value.rules.map((r) => asRule(r as never))}
+            rules={value.rules}
             editable={current.editable}
             source={null}
-            onChange={(rules) => change({ rules: rules.map((r) => ruleValue(r) as never) })}
+            onChange={(rules) => change({ rules: rules.map(cleanRule) })}
           />
           <div className="muted small">Saved with the Save button; the version goes up and the SHA-256 is recomputed.</div>
         </div>

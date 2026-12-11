@@ -2,7 +2,7 @@
 // state; and the live pattern check of pattern inputs.
 import { useEffect, useId, useState } from "react";
 import { commands } from "../../ipc/bindings";
-import type { PatternCheck, SettingView_Serialize, Value } from "../../ipc/bindings";
+import type { AfterUploadAction_Deserialize, PatternCheck, SettingView_Serialize, Value } from "../../ipc/bindings";
 import { Tip } from "../../ui/Tip";
 import type { Draft } from "./draft";
 import { itemsKey, itemsOf, revert, setItems, setValue, valueOf } from "./draft";
@@ -104,7 +104,7 @@ function ListControl(props: { id: string; setting: SettingView_Serialize; draft:
   );
 }
 
-type MoveTarget = { action?: string; path?: string; bucket?: string; prefix?: string };
+type MoveTarget = AfterUploadAction_Deserialize;
 
 /** `after_upload.*`: none, or a move to a folder (directory Source) or a
  * bucket prefix (S3 Source). */
