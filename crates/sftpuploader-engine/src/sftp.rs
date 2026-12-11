@@ -5,6 +5,12 @@
 //!   and checked during key exchange, before any credential is sent. Without
 //!   a pin the connection is refused and the error names the fingerprint the
 //!   server presented.
+//! - Key exchange follows `sftp.key_exchange`: `prefer` offers the hybrid
+//!   post-quantum exchanges first with classical fallbacks, `require` offers
+//!   only hybrids (and also refuses a classical result in the key-exchange
+//!   hook, at the first exchange and at every rekey), `classical` offers no
+//!   hybrid. The negotiated algorithm is reported through
+//!   [`RemoteSession::key_exchange`].
 //! - Password authentication, the password coming from the
 //!   [`SecretProvider`] under [`names::SFTP_PASSWORD`].
 //! - Uploads pipeline writes through `RawSftpSession::write_nowait` with at
@@ -19,18 +25,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use russh::client;
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use russh::{AlgorithmKind, Preferred, client};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use sftpuploader_core::config::SftpConfig;
+use sftpuploader_core::config::{KeyExchange, SftpConfig};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::remote::{
     AckedBytes, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
+    is_post_quantum_kex,
 };
 use crate::secrets::{SecretProvider, names};
 
@@ -100,6 +107,7 @@ impl Remote for SftpRemote {
             pin,
             password.expose(),
             keep_alive,
+            destination.key_exchange,
         );
         match tokio::time::timeout(connect_timeout, connect).await {
             Ok(result) => result.map(|s| Box::new(s) as Box<dyn RemoteSession>),
@@ -119,16 +127,21 @@ async fn open_session(
     pin: Option<Pin>,
     password: &str,
     keep_alive: Option<Duration>,
+    policy: KeyExchange,
 ) -> Result<SftpSession, RemoteError> {
     let config = Arc::new(client::Config {
         keepalive_interval: keep_alive,
         nodelay: true,
+        preferred: preferred(policy),
         ..Default::default()
     });
     let presented = Arc::new(Mutex::new(None));
+    let negotiated = Arc::new(Mutex::new(None));
     let handler = HostKeyCheck {
         pin: pin.clone(),
         presented: presented.clone(),
+        policy,
+        negotiated: negotiated.clone(),
     };
     let mut ssh = match client::connect(config, (host, port), handler).await {
         Ok(ssh) => ssh,
@@ -149,12 +162,28 @@ async fn open_session(
                 )),
             });
         }
+        Err(russh::Error::NoCommonAlgo {
+            kind: AlgorithmKind::Kex,
+            theirs,
+            ..
+        }) if policy == KeyExchange::Require => {
+            return Err(RemoteError::failed(no_hybrid_message(
+                host,
+                &theirs.join(","),
+            )));
+        }
+        Err(russh::Error::Kex) if policy == KeyExchange::Require => {
+            // The key-exchange hook refused a classical result.
+            let algorithm = lock(&negotiated).clone().unwrap_or_default();
+            return Err(RemoteError::failed(no_hybrid_message(host, &algorithm)));
+        }
         Err(e) => {
             return Err(RemoteError::failed(format!(
                 "cannot connect to {host}:{port}: {e}"
             )));
         }
     };
+    let key_exchange = lock(&negotiated).clone();
 
     let auth = ssh
         .authenticate_password(username, password)
@@ -193,7 +222,38 @@ async fn open_session(
         sftp,
         posix_rename,
         chunk,
+        key_exchange,
     })
+}
+
+/// The algorithm preferences for a `sftp.key_exchange` policy.
+fn preferred(policy: KeyExchange) -> Preferred {
+    match policy {
+        KeyExchange::Prefer => Preferred::DEFAULT,
+        KeyExchange::Require => Preferred::POST_QUANTUM,
+        // The default order without the hybrids; the extension markers
+        // (ext-info, strict kex) stay.
+        KeyExchange::Classical => Preferred {
+            kex: Preferred::DEFAULT
+                .kex
+                .iter()
+                .filter(|name| !is_post_quantum_kex(name.as_ref()))
+                .cloned()
+                .collect(),
+            ..Preferred::DEFAULT
+        },
+    }
+}
+
+fn no_hybrid_message(host: &str, offered: &str) -> String {
+    format!(
+        "{host} offers no hybrid post-quantum key exchange (it offers {offered}), and \
+         sftp.key_exchange = \"require\" refuses a classical one"
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A configured host-key pin: the base64 part of a `SHA256:` fingerprint.
@@ -218,10 +278,15 @@ impl Pin {
     }
 }
 
-/// Checks the server's host key during key exchange, before authentication.
+/// Checks the server's host key during key exchange, before authentication,
+/// and records (under `require`: enforces) the negotiated key exchange.
 struct HostKeyCheck {
     pin: Option<Pin>,
     presented: Arc<Mutex<Option<String>>>,
+    policy: KeyExchange,
+    /// The algorithm of the first key exchange (rekeys are checked, not
+    /// recorded).
+    negotiated: Arc<Mutex<Option<String>>>,
 }
 
 impl client::Handler for HostKeyCheck {
@@ -240,6 +305,22 @@ impl client::Handler for HostKeyCheck {
         *self.presented.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         Ok(accepted)
     }
+
+    /// Runs after the first key exchange (before authentication: an error
+    /// here ends the connection) and after every rekey.
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let algorithm = names.kex.as_ref();
+        lock(&self.negotiated).get_or_insert_with(|| algorithm.to_owned());
+        if self.policy == KeyExchange::Require && !is_post_quantum_kex(algorithm) {
+            return Err(russh::Error::Kex);
+        }
+        Ok(())
+    }
 }
 
 struct SftpSession {
@@ -248,6 +329,7 @@ struct SftpSession {
     sftp: RawSftpSession,
     posix_rename: bool,
     chunk: usize,
+    key_exchange: Option<String>,
 }
 
 #[async_trait]
@@ -318,6 +400,10 @@ impl RemoteSession for SftpSession {
             .await
             .map(|_| ())
             .map_err(map_err)
+    }
+
+    fn key_exchange(&self) -> Option<String> {
+        self.key_exchange.clone()
     }
 
     async fn delete(&mut self, path: &str) -> Result<(), RemoteError> {

@@ -50,6 +50,26 @@ pub trait RemoteSession: Send {
 
     /// `Ok(None)` when the object does not exist.
     async fn stat(&mut self, path: &str) -> Result<Option<RemoteFileInfo>, RemoteError>;
+
+    /// The key exchange algorithm negotiated when the session was opened,
+    /// for example `mlkem768x25519-sha256`. `None` when the adapter has no
+    /// key exchange to report.
+    fn key_exchange(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Whether a key exchange algorithm is a hybrid post-quantum exchange (as
+/// opposed to a classical one such as `curve25519-sha256`).
+pub fn is_post_quantum_kex(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        "mlkem768x25519-sha256"
+            | "mlkem768nistp256-sha256"
+            | "mlkem1024nistp384-sha384"
+            | "sntrup761x25519-sha512"
+            | "sntrup761x25519-sha512@openssh.com"
+    )
 }
 
 /// What [`RemoteSession::stat`] knows about an object.

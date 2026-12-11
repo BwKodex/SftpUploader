@@ -160,6 +160,17 @@ fn log_event(stderr: &mut dyn Write, event: &RunEvent) {
             Some(source) => format!("warning: {source}: {message}"),
             None => format!("warning: {message}"),
         },
+        RunEvent::KexNegotiated {
+            algorithm,
+            post_quantum,
+        } => format!(
+            "key exchange: {algorithm} ({})",
+            if *post_quantum {
+                "post-quantum hybrid"
+            } else {
+                "classical"
+            }
+        ),
         RunEvent::FileOutcome {
             source,
             path,
