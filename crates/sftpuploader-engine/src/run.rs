@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::clock::Clock;
-use crate::host_key::HostKeyDecider;
+use crate::host_key::HostKeyPrompts;
 use crate::orchestrator;
 use crate::remote::Remote;
 use crate::secrets::SecretProvider;
@@ -42,7 +42,7 @@ pub struct Engine {
     deps: EngineDeps,
     state: Option<StateStore>,
     profiles: Option<ProfileStore>,
-    host_keys: Option<Arc<dyn HostKeyDecider>>,
+    host_keys: Option<HostKeyPrompts>,
 }
 
 impl Engine {
@@ -57,11 +57,12 @@ impl Engine {
         }
     }
 
-    /// Asks `decider` about a host key when no `sftp.host_key_fingerprint`
-    /// is configured (interactive surfaces). Without one such a Run ends
-    /// with exit code 3. See [`crate::host_key`].
-    pub fn with_host_key_decider(mut self, decider: Arc<dyn HostKeyDecider>) -> Self {
-        self.host_keys = Some(decider);
+    /// With no `sftp.host_key_fingerprint` configured, a Run parks its
+    /// host-key question in `prompts` for the interactive surface to answer.
+    /// Without prompts such a Run ends with exit code 3. See
+    /// [`crate::host_key`].
+    pub fn with_host_key_prompts(mut self, prompts: HostKeyPrompts) -> Self {
+        self.host_keys = Some(prompts);
         self
     }
 
@@ -323,7 +324,7 @@ pub enum RunEvent {
         post_quantum: bool,
     },
     /// No host key is pinned and the server presented this one: the Run
-    /// waits for the surface's decider (see [`crate::host_key`]).
+    /// waits for the surface's answer (see [`crate::host_key`]).
     #[serde(rename_all = "camelCase")]
     HostKeyPrompt {
         host: String,

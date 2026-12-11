@@ -18,7 +18,7 @@ async fn a_run_streams_its_events_and_progress_to_the_window() {
     let hub = world.hub();
     let window = Arc::new(Recorder::default());
 
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
     let result = window.result().await;
 
     assert_eq!(result.run_id, run_id);
@@ -43,7 +43,7 @@ async fn only_the_checked_sources_are_uploaded() {
     let hub = world.hub();
     let window = Arc::new(Recorder::default());
 
-    hub.start(upload(Some(&["beta"])), window.clone()).unwrap();
+    hub.start(upload(Some(&["beta"])), window.sink()).unwrap();
     let result = window.result().await;
 
     assert_eq!(result.exit_code, ExitCode::Ok);
@@ -57,14 +57,14 @@ async fn a_reloaded_window_re_attaches_and_gets_every_event_once() {
     world.remote.ack_slowly(512, Duration::from_millis(20));
     let hub = world.hub();
     let first = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), first.clone()).unwrap();
+    let run_id = hub.start(upload(None), first.sink()).unwrap();
 
     // Wait until the Run is under way, then "reload": a new window attaches.
     while first.events().len() < 3 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let reloaded = Arc::new(Recorder::default());
-    let attached = hub.attach(reloaded.clone()).expect("a Run is active");
+    let attached = hub.attach(reloaded.sink()).expect("a Run is active");
     assert_eq!(attached.run_id, run_id);
     assert!(!attached.finished);
     let result = reloaded.result().await;
@@ -94,15 +94,15 @@ async fn a_reloaded_window_re_attaches_and_gets_every_event_once() {
 async fn attaching_without_a_run_finds_none_and_after_a_run_finds_the_finished_one() {
     let world = World::new();
     let hub = world.hub();
-    assert!(hub.attach(Arc::new(Recorder::default())).is_none());
+    assert!(hub.attach(Arc::new(Recorder::default()).sink()).is_none());
 
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
     window.result().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let reloaded = Arc::new(Recorder::default());
-    let attached = hub.attach(reloaded.clone()).expect("the last Run is kept");
+    let attached = hub.attach(reloaded.sink()).expect("the last Run is kept");
     assert_eq!(attached.run_id, run_id);
     assert!(attached.finished);
     assert_eq!(reloaded.events(), window.events());
@@ -114,10 +114,10 @@ async fn a_second_run_cannot_start_while_one_is_active() {
     world.remote.ack_slowly(1, Duration::from_millis(50));
     let hub = world.hub();
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
 
     let error = hub
-        .start(upload(None), Arc::new(Recorder::default()))
+        .start(upload(None), Arc::new(Recorder::default()).sink())
         .unwrap_err();
 
     assert_eq!(error.code, AppErrorCode::RunActive);
@@ -131,7 +131,7 @@ async fn cancelling_ends_the_run_with_the_cancelled_exit_code() {
     world.remote.ack_slowly(1, Duration::from_millis(50));
     let hub = world.hub();
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
 
     hub.cancel(run_id).unwrap();
     let result = window.result().await;
@@ -146,7 +146,7 @@ async fn the_gui_takes_the_run_lock_and_a_held_lock_refuses_the_run() {
     let hub = world.hub();
 
     let error = hub
-        .start(upload(None), Arc::new(Recorder::default()))
+        .start(upload(None), Arc::new(Recorder::default()).sink())
         .unwrap_err();
 
     assert_eq!(error.code, AppErrorCode::LockHeld);
@@ -154,7 +154,7 @@ async fn the_gui_takes_the_run_lock_and_a_held_lock_refuses_the_run() {
     // The GUI's own Run holds the lock until it ends.
     world.remote.ack_slowly(1, Duration::from_millis(50));
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
     assert!(
         RunLock::acquire(&world.data).is_err(),
         "held by the GUI Run"
@@ -172,7 +172,7 @@ async fn a_missing_data_directory_is_reported_before_anything_runs() {
     let hub = world.hub();
 
     let error = hub
-        .start(upload(None), Arc::new(Recorder::default()))
+        .start(upload(None), Arc::new(Recorder::default()).sink())
         .unwrap_err();
 
     assert_eq!(error.code, AppErrorCode::DataDirMissing);
@@ -190,7 +190,7 @@ async fn a_broken_configuration_is_a_config_error() {
     let hub = world.hub();
 
     let error = hub
-        .start(upload(None), Arc::new(Recorder::default()))
+        .start(upload(None), Arc::new(Recorder::default()).sink())
         .unwrap_err();
 
     assert_eq!(error.code, AppErrorCode::ConfigError);
@@ -207,7 +207,7 @@ async fn a_dry_run_leaves_its_plan_summary_for_latest_plan_summary() {
             mode: StartRunMode::DryRun,
             sources: None,
         },
-        recorder.clone(),
+        recorder.sink(),
     )
     .unwrap();
     assert_eq!(recorder.result().await.exit_code, ExitCode::Ok);

@@ -59,7 +59,7 @@ enum QuitReason {
 /// [`Tui::tick`] often (it reads Run events) and draw with [`Tui::render`].
 pub struct Tui {
     ctx: Context,
-    pages: Vec<Box<dyn Page>>,
+    pages: Vec<Page>,
     current: PageId,
     size: (u16, u16),
     quit: Quit,
@@ -102,11 +102,8 @@ impl Tui {
         self.tip.as_ref()
     }
 
-    fn page(&self) -> Option<&dyn Page> {
-        self.pages
-            .iter()
-            .find(|p| p.id() == self.current)
-            .map(|p| &**p)
+    fn page(&self) -> Option<&Page> {
+        self.pages.iter().find(|p| p.id() == self.current)
     }
 
     /// True once the terminal UI should close.

@@ -36,7 +36,7 @@ use sftpuploader_engine::logging::{LogSetup, Surface};
 use sftpuploader_engine::secrets::{Secret, SecretState};
 use toml::Value;
 
-use super::{Page, PageId, Tip};
+use super::Tip;
 use crate::tui::Context;
 use crate::tui::help::{self, TipText};
 use crate::tui::input::{InputOutcome, PathInput};
@@ -1314,12 +1314,8 @@ impl SettingsPage {
     }
 }
 
-impl Page for SettingsPage {
-    fn id(&self) -> PageId {
-        PageId::Settings
-    }
-
-    fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
+impl SettingsPage {
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
         if ctx.runner.config_generation() != self.generation && !self.dirty() {
             self.reopen(ctx);
         }
@@ -1347,7 +1343,7 @@ impl Page for SettingsPage {
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Context) -> bool {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, ctx: &mut Context) -> bool {
         if self.editing.is_some() {
             self.edit_key(key, ctx);
             return true;
@@ -1442,11 +1438,11 @@ impl Page for SettingsPage {
         true
     }
 
-    fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
+    pub(super) fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
         KEYS
     }
 
-    fn tip(&self, ctx: &Context) -> Tip {
+    pub(super) fn tip(&self, ctx: &Context) -> Tip {
         let rows = self.rows(ctx);
         let row = rows.get(self.cursor);
         match row {
@@ -1471,11 +1467,11 @@ impl Page for SettingsPage {
         }
     }
 
-    fn captures_keys(&self) -> bool {
+    pub(super) fn captures_keys(&self) -> bool {
         self.editing.is_some()
     }
 
-    fn has_unsaved_changes(&self) -> bool {
+    pub(super) fn has_unsaved_changes(&self) -> bool {
         self.dirty()
     }
 }

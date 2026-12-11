@@ -796,7 +796,7 @@ path: string; members: number; bytes: number } |
 { kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | 
 /**
  *  No host key is pinned and the server presented this one: the Run
- *  waits for the surface's decider (see [`crate::host_key`]).
+ *  waits for the surface's answer (see [`crate::host_key`]).
  */
 { kind: "hostKeyPrompt"; host: string; port: number; 
 /**  `SHA256:<base64>`: the form that is pinned when accepted. */
@@ -837,7 +837,7 @@ path: string; members: number; bytes: number } |
 { kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | 
 /**
  *  No host key is pinned and the server presented this one: the Run
- *  waits for the surface's decider (see [`crate::host_key`]).
+ *  waits for the surface's answer (see [`crate::host_key`]).
  */
 { kind: "hostKeyPrompt"; host: string; port: number; 
 /**  `SHA256:<base64>`: the form that is pinned when accepted. */

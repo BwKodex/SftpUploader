@@ -20,7 +20,7 @@ use sftpuploader_core::config::{Config, PackagingPolicy};
 use sftpuploader_core::plan_summary::{PlanSummary, PlanWarning, RoutedTo};
 use sftpuploader_engine::{FileOutcome, ProgressSnapshot, RunEvent, RunMode, SourceSelection};
 
-use super::{Page, PageId, Tip};
+use super::Tip;
 use crate::tui::Context;
 use crate::tui::help;
 use crate::tui::input::{InputOutcome, PathInput};
@@ -892,12 +892,8 @@ fn item_line(
     Line::from(spans)
 }
 
-impl Page for UploadPage {
-    fn id(&self) -> PageId {
-        PageId::Upload
-    }
-
-    fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
+impl UploadPage {
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
         self.sync_sources(ctx.runner.config());
         let [status, files, log] = Layout::vertical([
             Constraint::Length(2),
@@ -921,7 +917,7 @@ impl Page for UploadPage {
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Context) -> bool {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, ctx: &mut Context) -> bool {
         if self.export.is_some() {
             self.export_key(key, ctx);
             return true;
@@ -968,7 +964,7 @@ impl Page for UploadPage {
         true
     }
 
-    fn on_run_event(&mut self, event: &RunEvent, _ctx: &Context) {
+    pub(super) fn on_run_event(&mut self, event: &RunEvent, _ctx: &Context) {
         match event {
             RunEvent::Started { .. } => {
                 for source in &mut self.sources {
@@ -1020,15 +1016,15 @@ impl Page for UploadPage {
         }
     }
 
-    fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
+    pub(super) fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
         KEYS
     }
 
-    fn captures_keys(&self) -> bool {
+    pub(super) fn captures_keys(&self) -> bool {
         self.export.is_some()
     }
 
-    fn tip(&self, ctx: &Context) -> Tip {
+    pub(super) fn tip(&self, ctx: &Context) -> Tip {
         if self.show_plan {
             return help::tip(help::TIP_PLAN);
         }

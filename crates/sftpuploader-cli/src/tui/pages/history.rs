@@ -25,7 +25,7 @@ use sftpuploader_engine::state::{DATABASE_FILE, RunFileRecord, RunRecord, RunSta
 use sftpuploader_engine::{FileOutcome, RunEvent, RunId, RunMode, SourceSelection};
 use time::macros::format_description;
 
-use super::{Page, PageId, Tip};
+use super::Tip;
 use crate::report::export_report;
 use crate::tui::Context;
 use crate::tui::help;
@@ -487,12 +487,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Tab", "files"),
 ];
 
-impl Page for HistoryPage {
-    fn id(&self) -> PageId {
-        PageId::History
-    }
-
-    fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
+impl HistoryPage {
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
         if self.loaded_at.is_none_or(|at| at.elapsed() >= RELOAD_EVERY) {
             self.reload(ctx);
         }
@@ -507,7 +503,7 @@ impl Page for HistoryPage {
         self.render_status(frame, status, ctx);
     }
 
-    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Context) -> bool {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, ctx: &mut Context) -> bool {
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -560,17 +556,17 @@ impl Page for HistoryPage {
         true
     }
 
-    fn on_run_event(&mut self, event: &RunEvent, _ctx: &Context) {
+    pub(super) fn on_run_event(&mut self, event: &RunEvent, _ctx: &Context) {
         if matches!(event, RunEvent::Started { .. } | RunEvent::Finished { .. }) {
             self.loaded_at = None;
         }
     }
 
-    fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
+    pub(super) fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
         KEYS
     }
 
-    fn tip(&self, _ctx: &Context) -> Tip {
+    pub(super) fn tip(&self, _ctx: &Context) -> Tip {
         help::tip(help::TIP_HISTORY)
     }
 }

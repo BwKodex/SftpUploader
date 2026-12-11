@@ -42,7 +42,7 @@ fn engine(remote: &FakeRemote, prompts: Option<&HostKeyPrompts>) -> Engine {
         secrets: Arc::new(FakeSecrets::new()),
     });
     match prompts {
-        Some(prompts) => engine.with_host_key_decider(Arc::new(prompts.clone())),
+        Some(prompts) => engine.with_host_key_prompts(prompts.clone()),
         None => engine,
     }
 }

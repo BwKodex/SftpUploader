@@ -21,7 +21,7 @@ mod transfer;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use sftpuploader_core::archive::PlannedArchive;
@@ -36,7 +36,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::data_dir::{STAGING_DIR, account_name};
-use crate::host_key::{HostKeyDecider, HostKeyDecision, HostKeyQuestion};
+use crate::host_key::{HostKeyDecision, HostKeyPrompts, HostKeyQuestion};
 use crate::meter::Meter;
 use crate::remote::{RemoteError, RemoteErrorKind, RemoteSession, is_post_quantum_kex};
 use crate::run::{
@@ -58,7 +58,7 @@ pub(crate) struct RunContext {
     pub cancel: CancellationToken,
     pub state: Option<StateStore>,
     pub profiles: Option<ProfileStore>,
-    pub host_keys: Option<Arc<dyn HostKeyDecider>>,
+    pub host_keys: Option<HostKeyPrompts>,
 }
 
 /// A Run stops early with this exit code (`Err`); `Ok` runs on.
@@ -506,14 +506,14 @@ impl Run {
         Ok(())
     }
 
-    /// Opens the session. An unpinned host key goes to the decider, if
+    /// Opens the session. An unpinned host key is asked through the host-key prompts, if
     /// any: accepted, the Run connects again with it pinned.
     async fn connect(&mut self) -> Step<Box<dyn RemoteSession>> {
         let error = match self.try_connect().await? {
             Ok(session) => return Ok(session),
             Err(e) => e,
         };
-        let (Some(decider), Some(key)) = (self.ctx.host_keys.clone(), error.host_key.clone())
+        let (Some(prompts), Some(key)) = (self.ctx.host_keys.clone(), error.host_key.clone())
         else {
             return Err(self.connect_failed(&error));
         };
@@ -535,7 +535,7 @@ impl Run {
         });
         let decision = tokio::select! {
             _ = self.ctx.cancel.cancelled() => return Err(ExitCode::Cancelled),
-            decision = decider.decide(&question) => decision,
+            decision = prompts.decide(&question) => decision,
         };
         let accepted = decision == HostKeyDecision::Accept;
         self.emit(RunEvent::HostKeyDecided { accepted });

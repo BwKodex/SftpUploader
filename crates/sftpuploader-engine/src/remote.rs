@@ -112,7 +112,7 @@ pub enum RemoteErrorKind {
     Failed,
     /// `connect`: no `sftp.host_key_fingerprint` is configured and the
     /// server presented [`RemoteError::host_key`]. The engine may ask the
-    /// user ([`crate::host_key::HostKeyDecider`]) and connect again with it
+    /// user ([`crate::host_key::HostKeyPrompts`]) and connect again with it
     /// pinned.
     UnknownHostKey,
 }

@@ -2,8 +2,6 @@
 //! holds the run lock of the Data Directory while it runs, like a Headless
 //! Run. Every page reaches it through [`super::Context`].
 
-use std::sync::Arc;
-
 use sftpuploader_core::config::edit::SettingsEditor;
 use sftpuploader_core::config::{Config, ConfigInputs, Severity, load};
 use sftpuploader_engine::data_dir::RunLock;
@@ -241,7 +239,7 @@ impl Runner {
         let _runtime = self.runtime.enter();
         let engine = Engine::new(self.deps.clone())
             .with_state(state)
-            .with_host_key_decider(Arc::new(self.host_keys.clone()));
+            .with_host_key_prompts(self.host_keys.clone());
         let mut handle = engine.start(RunRequest {
             config,
             mode: mode.clone(),

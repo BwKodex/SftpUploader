@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::{Page, PageId, Tip};
+use super::{PageId, Tip};
 use crate::tui::Context;
 use crate::tui::help::{self, Topic};
 
@@ -48,12 +48,8 @@ impl HelpPage {
     }
 }
 
-impl Page for HelpPage {
-    fn id(&self) -> PageId {
-        PageId::Help
-    }
-
-    fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
+impl HelpPage {
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, ctx: &Context) {
         let theme = &ctx.theme;
         let [list, text] =
             Layout::horizontal([Constraint::Length(LIST_WIDTH), Constraint::Min(10)]).areas(area);
@@ -115,7 +111,7 @@ impl Page for HelpPage {
         );
     }
 
-    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Context) -> bool {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Context) -> bool {
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -136,11 +132,11 @@ impl Page for HelpPage {
         true
     }
 
-    fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
+    pub(super) fn key_hints(&self) -> &'static [(&'static str, &'static str)] {
         KEYS
     }
 
-    fn tip(&self, _ctx: &Context) -> Tip {
+    pub(super) fn tip(&self, _ctx: &Context) -> Tip {
         help::tip(help::TIP_HELP)
     }
 }

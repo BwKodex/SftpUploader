@@ -28,12 +28,36 @@ use tokio_util::sync::CancellationToken;
 
 use crate::history::{RunFileRow, RunSummary};
 
-/// Where a Run's events and progress go: the window's two Channels.
-pub trait RunSink: Send + Sync {
-    /// Delivers one event (lossless, in order). False when the window is gone.
-    fn event(&self, event: &RunEvent) -> bool;
-    /// Delivers the latest progress snapshot. False when the window is gone.
-    fn progress(&self, snapshot: &ProgressSnapshot) -> bool;
+type Deliver<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
+
+/// Where a Run's events and progress go: the window's two Channels (in
+/// tests, a recorder). Each delivery returns false once the window is gone.
+#[derive(Clone)]
+pub struct RunSink {
+    event: Deliver<RunEvent>,
+    progress: Deliver<ProgressSnapshot>,
+}
+
+impl RunSink {
+    /// `event` gets every event (lossless, in order), `progress` the latest
+    /// snapshots.
+    pub fn new(
+        event: impl Fn(&RunEvent) -> bool + Send + Sync + 'static,
+        progress: impl Fn(&ProgressSnapshot) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            event: Arc::new(event),
+            progress: Arc::new(progress),
+        }
+    }
+
+    fn event(&self, event: &RunEvent) -> bool {
+        (self.event)(event)
+    }
+
+    fn progress(&self, snapshot: &ProgressSnapshot) -> bool {
+        (self.progress)(snapshot)
+    }
 }
 
 /// What the Upload screen asks for.
@@ -139,7 +163,7 @@ struct Current {
     run_id: RunId,
     backlog: Vec<RunEvent>,
     latest: ProgressSnapshot,
-    sink: Option<Arc<dyn RunSink>>,
+    sink: Option<RunSink>,
     cancel: CancellationToken,
     finished: bool,
 }
@@ -183,7 +207,7 @@ impl RunHub {
     ///
     /// # Panics
     /// Outside a Tokio runtime.
-    pub fn start(&self, request: StartRun, sink: Arc<dyn RunSink>) -> Result<RunId, AppError> {
+    pub fn start(&self, request: StartRun, sink: RunSink) -> Result<RunId, AppError> {
         let mode = match request.mode {
             StartRunMode::Upload => RunMode::Upload,
             StartRunMode::DryRun => RunMode::DryRun,
@@ -200,7 +224,7 @@ impl RunHub {
     ///
     /// # Panics
     /// Outside a Tokio runtime.
-    pub fn retry_failed(&self, run_id: RunId, sink: Arc<dyn RunSink>) -> Result<RunId, AppError> {
+    pub fn retry_failed(&self, run_id: RunId, sink: RunSink) -> Result<RunId, AppError> {
         self.launch(
             RunMode::Retry { retry_of: run_id },
             SourceSelection::All,
@@ -212,7 +236,7 @@ impl RunHub {
         &self,
         mode: RunMode,
         sources: SourceSelection,
-        sink: Arc<dyn RunSink>,
+        sink: RunSink,
     ) -> Result<RunId, AppError> {
         let mut current = self.lock();
         if current.as_ref().is_some_and(|c| !c.finished) {
@@ -225,7 +249,7 @@ impl RunHub {
 
         let mut engine = Engine::new(self.deps.clone())
             .with_profiles(ProfileStore::for_inputs(&self.inputs))
-            .with_host_key_decider(Arc::new(self.host_keys.clone()));
+            .with_host_key_prompts(self.host_keys.clone());
         // A Dry Run is offline and records nothing: no Data Directory, no
         // run lock, no Upload State.
         let mut run_lock = None;
@@ -481,7 +505,7 @@ impl RunHub {
     /// Re-attaches a (reloaded) window to the current or last Run: replays
     /// its events, sends the latest snapshot, then streams to `sink` only.
     /// `None` when no Run has started since the app launched.
-    pub fn attach(&self, sink: Arc<dyn RunSink>) -> Option<AttachedRun> {
+    pub fn attach(&self, sink: RunSink) -> Option<AttachedRun> {
         let mut current = self.lock();
         let c = current.as_mut()?;
         for event in &c.backlog {

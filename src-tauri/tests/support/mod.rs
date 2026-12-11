@@ -21,22 +21,25 @@ pub struct Recorder {
     finished: Notify,
 }
 
-impl RunSink for Recorder {
-    fn event(&self, event: &RunEvent) -> bool {
-        self.events.lock().unwrap().push(event.clone());
-        if matches!(event, RunEvent::Finished { .. }) {
-            self.finished.notify_one();
-        }
-        true
-    }
-
-    fn progress(&self, snapshot: &ProgressSnapshot) -> bool {
-        self.progress.lock().unwrap().push(snapshot.clone());
-        true
-    }
-}
-
 impl Recorder {
+    /// The window this recorder stands in for.
+    pub fn sink(self: &Arc<Self>) -> RunSink {
+        let (events, progress) = (self.clone(), self.clone());
+        RunSink::new(
+            move |event| {
+                events.events.lock().unwrap().push(event.clone());
+                if matches!(event, RunEvent::Finished { .. }) {
+                    events.finished.notify_one();
+                }
+                true
+            },
+            move |snapshot| {
+                progress.progress.lock().unwrap().push(snapshot.clone());
+                true
+            },
+        )
+    }
+
     pub async fn result(&self) -> RunResult {
         loop {
             let notified = self.finished.notified();

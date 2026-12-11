@@ -60,19 +60,11 @@ const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 struct SmokeTest(AtomicBool);
 
 /// Forwards a Run to the window's two Channels.
-struct ChannelSink {
-    events: Channel<RunEvent>,
-    progress: Channel<ProgressSnapshot>,
-}
-
-impl RunSink for ChannelSink {
-    fn event(&self, event: &RunEvent) -> bool {
-        self.events.send(event.clone()).is_ok()
-    }
-
-    fn progress(&self, snapshot: &ProgressSnapshot) -> bool {
-        self.progress.send(snapshot.clone()).is_ok()
-    }
+fn channel_sink(events: Channel<RunEvent>, progress: Channel<ProgressSnapshot>) -> RunSink {
+    RunSink::new(
+        move |event| events.send(event.clone()).is_ok(),
+        move |snapshot| progress.send(snapshot.clone()).is_ok(),
+    )
 }
 
 /// Starts a Run (Upload now or Dry Run) over the checked Sources.
@@ -83,7 +75,7 @@ async fn start_run(
     events: Channel<RunEvent>,
     progress: Channel<ProgressSnapshot>,
 ) -> Result<RunId, AppError> {
-    hub.start(request, Arc::new(ChannelSink { events, progress }))
+    hub.start(request, channel_sink(events, progress))
 }
 
 /// Re-attaches a (reloaded) window to the current or last Run: its events
@@ -94,7 +86,7 @@ async fn active_run(
     events: Channel<RunEvent>,
     progress: Channel<ProgressSnapshot>,
 ) -> Result<Option<AttachedRun>, AppError> {
-    Ok(hub.attach(Arc::new(ChannelSink { events, progress })))
+    Ok(hub.attach(channel_sink(events, progress)))
 }
 
 #[tauri::command]
@@ -133,7 +125,7 @@ async fn retry_failed(
     events: Channel<RunEvent>,
     progress: Channel<ProgressSnapshot>,
 ) -> Result<RunId, AppError> {
-    hub.retry_failed(run_id, Arc::new(ChannelSink { events, progress }))
+    hub.retry_failed(run_id, channel_sink(events, progress))
 }
 
 /// Answers a `hostKeyPrompt` event: accepting saves the key and the Run

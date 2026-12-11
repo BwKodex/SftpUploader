@@ -49,7 +49,7 @@ async fn file_progress_lists_what_a_running_run_is_uploading_now() {
         FakeSource::new().file("a1.txt", &big).file("a2.txt", &big),
     ));
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(Some(&["alpha"])), window.clone()).unwrap();
+    let run_id = hub.start(upload(Some(&["alpha"])), window.sink()).unwrap();
 
     let mut uploading = Vec::new();
     for _ in 0..500 {
@@ -77,12 +77,12 @@ async fn a_dry_run_needs_no_data_directory_and_no_run_lock() {
     let hub = world.hub();
 
     let window = Arc::new(Recorder::default());
-    hub.start(dry_run(), window.clone()).unwrap();
+    hub.start(dry_run(), window.sink()).unwrap();
     assert_eq!(window.result().await.exit_code, ExitCode::Ok);
 
     std::fs::remove_dir_all(&world.data).ok();
     let window = Arc::new(Recorder::default());
-    hub.start(dry_run(), window.clone()).unwrap();
+    hub.start(dry_run(), window.sink()).unwrap();
     assert_eq!(window.result().await.exit_code, ExitCode::Ok);
     assert!(!world.data.exists(), "a Dry Run creates nothing");
 }
@@ -94,7 +94,7 @@ async fn accepting_an_unknown_host_key_saves_it_and_the_next_run_does_not_ask() 
     let hub = world.hub();
 
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
     wait_for(&window, prompted).await;
     hub.confirm_host_key(run_id, true).unwrap();
     assert_eq!(window.result().await.exit_code, ExitCode::Ok);
@@ -108,7 +108,7 @@ async fn accepting_an_unknown_host_key_saves_it_and_the_next_run_does_not_ask() 
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     let window = Arc::new(Recorder::default());
-    hub.start(upload(None), window.clone()).unwrap();
+    hub.start(upload(None), window.sink()).unwrap();
     assert_eq!(window.result().await.exit_code, ExitCode::Ok);
     assert!(!window.events().iter().any(prompted));
 }
@@ -120,7 +120,7 @@ async fn rejecting_an_unknown_host_key_ends_with_exit_3_and_saves_nothing() {
     let hub = world.hub();
 
     let window = Arc::new(Recorder::default());
-    let run_id = hub.start(upload(None), window.clone()).unwrap();
+    let run_id = hub.start(upload(None), window.sink()).unwrap();
     wait_for(&window, prompted).await;
     hub.confirm_host_key(run_id, false).unwrap();
 
@@ -146,13 +146,13 @@ async fn retry_uploads_only_the_files_that_failed() {
         .fail_uploads_to("/upload/alpha/a2.txt", "permission denied");
     let hub = world.hub();
     let window = Arc::new(Recorder::default());
-    let first = hub.start(upload(None), window.clone()).unwrap();
+    let first = hub.start(upload(None), window.sink()).unwrap();
     assert_eq!(window.result().await.exit_code, ExitCode::SomeFailed);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     world.remote.stop_failing_uploads_to("/upload/alpha/a2.txt");
     let window = Arc::new(Recorder::default());
-    hub.retry_failed(first, window.clone()).unwrap();
+    hub.retry_failed(first, window.sink()).unwrap();
 
     assert_eq!(window.result().await.exit_code, ExitCode::Ok);
     assert_eq!(uploaded_paths(&window.events()), ["a2.txt"]);
@@ -183,7 +183,7 @@ async fn history_lists_every_run_newest_first_including_other_accounts() {
         .fail_uploads_to("/upload/beta/b1.txt", "permission denied");
     let hub = world.hub();
     let window = Arc::new(Recorder::default());
-    let mine = hub.start(upload(None), window.clone()).unwrap();
+    let mine = hub.start(upload(None), window.sink()).unwrap();
     window.result().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -276,7 +276,7 @@ async fn the_plan_summary_of_the_latest_dry_run_is_exported_as_json() {
     );
 
     let window = Arc::new(Recorder::default());
-    hub.start(dry_run(), window.clone()).unwrap();
+    hub.start(dry_run(), window.sink()).unwrap();
     window.result().await;
     hub.export_plan_summary(&target).unwrap();
 

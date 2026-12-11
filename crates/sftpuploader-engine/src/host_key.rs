@@ -3,26 +3,24 @@
 //!
 //! With no `sftp.host_key_fingerprint` configured, the adapter refuses the
 //! server's key ([`RemoteErrorKind::UnknownHostKey`]). An engine built with
-//! [`Engine::with_host_key_decider`] then emits
-//! [`RunEvent::HostKeyPrompt`], asks the decider and emits
+//! [`Engine::with_host_key_prompts`] then emits
+//! [`RunEvent::HostKeyPrompt`], parks the question in its
+//! [`HostKeyPrompts`] until the surface answers, and emits
 //! [`RunEvent::HostKeyDecided`]. Accepted: the Run connects again with the
 //! SHA-256 fingerprint pinned (for this Run only: saving it in the
-//! configuration is the surface's job). Rejected, or no decider: exit 3.
-//! A Dry Run never connects, so it never asks.
+//! configuration is the surface's job). Rejected, or no prompts (a
+//! Headless Run): exit 3. A Dry Run never connects, so it never asks.
 //!
-//! [`HostKeyPrompts`] is a ready decider for interactive surfaces: the Run
-//! parks its question there, the surface shows it (on the event, or by
-//! polling [`HostKeyPrompts::pending`]) and answers with
-//! [`HostKeyPrompts::answer`].
+//! The surface shows the question (on the event, or by polling
+//! [`HostKeyPrompts::pending`]) and answers with [`HostKeyPrompts::answer`].
 //!
 //! [`RemoteErrorKind::UnknownHostKey`]: crate::remote::RemoteErrorKind::UnknownHostKey
-//! [`Engine::with_host_key_decider`]: crate::Engine::with_host_key_decider
+//! [`Engine::with_host_key_prompts`]: crate::Engine::with_host_key_prompts
 //! [`RunEvent::HostKeyPrompt`]: crate::RunEvent::HostKeyPrompt
 //! [`RunEvent::HostKeyDecided`]: crate::RunEvent::HostKeyDecided
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -52,14 +50,7 @@ pub enum HostKeyDecision {
     Reject,
 }
 
-/// Decides whether to trust a host key no pin covers. The Run waits for the
-/// answer (a cancelled Run drops the future).
-#[async_trait]
-pub trait HostKeyDecider: Send + Sync {
-    async fn decide(&self, question: &HostKeyQuestion) -> HostKeyDecision;
-}
-
-/// A decider that parks each question until the surface answers it. One
+/// Where a Run parks its host-key question until the surface answers it. One
 /// question at a time (one Run at a time per surface); a newer question
 /// replaces an older one, which is then rejected. Cheap to clone.
 #[derive(Clone, Default)]
@@ -119,9 +110,10 @@ impl Drop for Withdraw<'_> {
     }
 }
 
-#[async_trait]
-impl HostKeyDecider for HostKeyPrompts {
-    async fn decide(&self, question: &HostKeyQuestion) -> HostKeyDecision {
+impl HostKeyPrompts {
+    /// Parks `question` and waits for the answer (a cancelled Run drops the
+    /// future, which withdraws the question).
+    pub(crate) async fn decide(&self, question: &HostKeyQuestion) -> HostKeyDecision {
         let (tx, rx) = oneshot::channel();
         *self.lock() = Some(Pending {
             question: question.clone(),
