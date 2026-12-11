@@ -53,9 +53,12 @@ let store: Store = {
       lock("scan.min_file_age_seconds", 60, "default"), lock("report.format", "csv", "user"),
       lock("ui.theme", "system", "user"), lock("logging.level", "info", "user") ],
     sources: [
-      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine" },
-      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine" },
-      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null, overriddenFields: [], origin: "machine" } ],
+      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine", groupPattern: "^(?<group>\\d{4})/", runPattern: "^(?<run>\\d{4}-\\d{2}-\\d{2})/", rules: [
+        { id: "m1", kind: "ignore", pattern: "\\.(tmp|part)$", origin: "machine" },
+        { id: "m2", kind: "keep", pattern: "(^|/)index\\.xml$", origin: "machine", companion: "{dir}/IMG_*.tif" },
+        { id: "m3", kind: "archive", pattern: "\\.tif$", origin: "machine", name: "images" } ] },
+      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine", rules: [], groupPattern: "", runPattern: "" },
+      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null, overriddenFields: [], origin: "machine", rules: [], groupPattern: "", runPattern: "" } ],
     destination: [ lock("sftp.host", "sftp.example.org", "machine"), lock("sftp.port", 22, "machine"), lock("sftp.user", "uploader", "machine"), lock("sftp.auth", "password", "machine") ],
   },
   secrets: [ { name: "SFTP_PASSWORD", set: true, viaEnv: false }, { name: "SFTP_KEY_PASSPHRASE", set: false, viaEnv: false } ],
@@ -131,10 +134,15 @@ export const mock = {
   saveSettings(draft: Record<string, unknown>) {
     const ap = (s: C.SettingView) => (!s.locked && s.key in draft ? { ...s, value: draft[s.key], layer: "user" as C.Layer } : s);
     store.config = { ...store.config, settings: store.config.settings.map(ap), destination: store.config.destination.map(ap),
-      sources: store.config.sources.map((s) => { const f = ["directory", "remotePath"].filter((k) => `source.${s.name}.${k}` in draft); const o = { ...s, overriddenFields: [...new Set([...s.overriddenFields, ...f])] }; f.forEach((k) => ((o as unknown as Record<string, unknown>)[k] = draft[`source.${s.name}.${k}`])); return o; }) }; emit(); },
+      sources: store.config.sources.map((s) => { const sd = s as unknown as Record<string, unknown>; for (const k of ["rules", "groupPattern", "runPattern"]) if (`source.${s.name}.${k}` in draft) sd[k] = draft[`source.${s.name}.${k}`]; const f = ["directory", "remotePath"].filter((k) => `source.${s.name}.${k}` in draft); const o = { ...s, overriddenFields: [...new Set([...s.overriddenFields, ...f])] }; f.forEach((k) => ((o as unknown as Record<string, unknown>)[k] = draft[`source.${s.name}.${k}`])); return o; }) }; emit(); },
+  testPattern(pattern: string): { ok: boolean; error?: string; matches: number; hasGroup: boolean } {
+    if (/\(\?<?[=!]/.test(pattern)) return { ok: false, error: "lookahead/lookbehind is not supported (Rust regex dialect); rewrite without it", matches: 0, hasGroup: false };
+    if (/\\[1-9]/.test(pattern)) return { ok: false, error: "backreferences are not supported (Rust regex dialect)", matches: 0, hasGroup: false };
+    try { const re = new RegExp(pattern, "i"); const paths = SAMPLE.map((f) => f.path); return { ok: true, matches: Math.round(paths.filter((p) => re.test(p)).length / paths.length * 18432), hasGroup: /\(\?<\w+>/.test(pattern) }; }
+    catch (e) { return { ok: false, error: String((e as Error).message), matches: 0, hasGroup: false }; } },
   addSource(s: { name: string; directory: string; remotePath: string; policy: "upload" | "archive" }) {
     if (!s.name || store.config.sources.some((x) => x.name === s.name)) return false;
-    store.config = { ...store.config, sources: [...store.config.sources, { ...s, profile: null, overriddenFields: [], origin: store.config.machineConfigWritable ? "machine" : "user" }] }; emit(); return true; },
+    store.config = { ...store.config, sources: [...store.config.sources, { ...s, profile: null, overriddenFields: [], origin: store.config.machineConfigWritable ? "machine" : "user", rules: [], groupPattern: "", runPattern: "" }] }; emit(); return true; },
   removeSource(name: string) { store.config = { ...store.config, sources: store.config.sources.filter((x) => !(x.name === name && x.origin === "user")) }; emit(); },
   revert(key: string) {
     const rv = (s: C.SettingView) => (s.key === key && s.machineValue !== undefined ? { ...s, value: s.machineValue, layer: "machine" as C.Layer } : s);

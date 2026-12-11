@@ -118,9 +118,38 @@ export function PlanPanel() {
 }
 const mockLastPlan = () => lastPlan;
 
+const RULE_HELP = {
+  ignore: "Ignore: matching files are never uploaded or packed. Wins over Keep and Archive.",
+  keep: "Keep: matching files are uploaded as-is even under the Archive policy. An optional companion (e.g. an index file) follows its data file: it is kept only if that data file was found and is itself kept.",
+  archive: "Archive: matching files are packed into zip Archives (named by the rule). Under the Archive policy, files no rule matches are packed too.",
+};
+function RulesEditor({ s, draft, setDraft, writable }: { s: C.SourceView; draft: Record<string, unknown>; setDraft: (d: Record<string, unknown>) => void; writable: boolean }) {
+  const key = (k: string) => `source.${s.name}.${k}`;
+  const rules = (draft[key("rules")] as C.Rule[] | undefined) ?? s.rules;
+  const set = (k: string, v: unknown) => setDraft({ ...draft, [key(k)]: v });
+  const upd = (id: string, patch: Partial<C.Rule>) => set("rules", rules.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  const add = (kind: C.Rule["kind"]) => set("rules", [...rules, { id: "u" + Math.random().toString(36).slice(2, 7), kind, pattern: "", origin: writable ? "machine" : "user", ...(kind === "archive" ? { name: "" } : {}) } as C.Rule]);
+  const val = (k: "groupPattern" | "runPattern") => String(key(k) in draft ? draft[key(k)] : s[k]);
+  const editable = (r: C.Rule) => r.origin === "user" || writable;
+  const PatternCell = ({ pattern }: { pattern: string }) => { const t = pattern ? mock.testPattern(pattern) : null; return <span className="muted small">{t ? (t.ok ? `matches ~${t.matches.toLocaleString()} of 18,432 files` : <span className="bad">⚠ {t.error}</span>) : ""}</span>; };
+  return (<div className="card rules"><div className="row"><b>Rules for {s.name}</b><Tip text="Patterns are regular expressions on the Source-relative path (Rust dialect: no lookahead/lookbehind/backreferences). Precedence: Ignore, then Keep, then Archive, then the Source's policy. Your rules are added after the machine's rules." /><span className="muted">{writable ? "saved to Machine Config" : "your rules are saved to your overrides; machine rules are read-only"}</span></div>
+    {(["ignore", "keep", "archive"] as const).map((kind) => (<div key={kind}><h3>{kind} rules <Tip text={RULE_HELP[kind]} /></h3>
+      {rules.filter((r) => r.kind === kind).map((r) => (<div className="ruleline" key={r.id}>
+        <input className="mono wide" placeholder="regex, e.g. \\.tmp$" value={r.pattern} disabled={!editable(r)} onChange={(e) => upd(r.id, { pattern: e.target.value })} />
+        {kind === "archive" && <input placeholder="rule name" value={r.name ?? ""} disabled={!editable(r)} onChange={(e) => upd(r.id, { name: e.target.value })} />}
+        {kind === "keep" && <input className="mono" placeholder="companion of data file (optional)" value={r.companion ?? ""} disabled={!editable(r)} onChange={(e) => upd(r.id, { companion: e.target.value })} />}
+        <Badge kind={r.origin === "user" ? "warn" : undefined}>{r.origin === "user" ? "yours" : "machine"}</Badge>
+        {r.origin === "user" && <button onClick={() => set("rules", rules.filter((x) => x.id !== r.id))}>Remove</button>}<PatternCell pattern={r.pattern} /></div>))}
+      <button onClick={() => add(kind)}>+ Add {kind} rule</button></div>))}
+    <h3>Grouping <Tip text="Optional. A group pattern with a named capture (?<group>…) splits files into one Archive per group; a run pattern with (?<run>…) separates runs. A file with no single group value goes to the run-level Archive." /></h3>
+    <div className="grid2"><label>Group pattern</label><span><input className="mono wide" value={val("groupPattern")} placeholder="^(?<group>…)/" onChange={(e) => set("groupPattern", e.target.value)} /> <PatternCell pattern={val("groupPattern")} /></span>
+      <label>Run pattern</label><span><input className="mono wide" value={val("runPattern")} placeholder="^(?<run>…)/" onChange={(e) => set("runPattern", e.target.value)} /> <PatternCell pattern={val("runPattern")} /></span></div></div>);
+}
+
 export function SettingsPanel() {
   const cfg = useStore((s) => s.config); const secrets = useStore((s) => s.secrets); const problems = useStore((s) => s.problems);
   const [secretEdit, setSecretEdit] = useState<string | null>(null);
+  const [rulesFor, setRulesFor] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>({}); const dirty = Object.keys(draft).length > 0;
   return (
     <div>
@@ -133,7 +162,8 @@ export function SettingsPanel() {
       <table><tbody>{cfg.sources.map((s) => { const f = (k: "directory" | "remotePath") => `source.${s.name}.${k}`; return (<tr key={s.name}><td><b>{s.name}</b></td>
         <td><input className="mono" value={String(f("directory") in draft ? draft[f("directory")] : s.directory)} onChange={(e) => setDraft({ ...draft, [f("directory")]: e.target.value })} /></td>
         <td><input className="mono" value={String(f("remotePath") in draft ? draft[f("remotePath")] : s.remotePath)} onChange={(e) => setDraft({ ...draft, [f("remotePath")]: e.target.value })} /></td>
-        <td><Badge>{s.policy === "upload" ? "upload as-is" : "archive"}</Badge> <Tip text={POLICY_HELP[s.policy]} /></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
+        <td><Badge>{s.policy === "upload" ? "upload as-is" : "archive"}</Badge> <Tip text={POLICY_HELP[s.policy]} /></td><td><button className={rulesFor === s.name ? "on" : ""} onClick={() => setRulesFor(rulesFor === s.name ? null : s.name)}>Rules ({(((draft[`source.${s.name}.rules`] as C.Rule[] | undefined) ?? s.rules).length)})</button></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
+      {cfg.sources.filter((s) => s.name === rulesFor).map((s) => <RulesEditor key={s.name} s={s} draft={draft} setDraft={setDraft} writable={cfg.machineConfigWritable} />)}
       <AddSource writable={cfg.machineConfigWritable} />
       <h3>Your settings</h3>
       <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable draft={draft} setDraft={setDraft} />)}</div>

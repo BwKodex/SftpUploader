@@ -77,7 +77,10 @@ export interface ConfigView {
   settings: SettingView[];                 // flat, key = TOML path e.g. "upload.concurrency"
   sources: SourceView[]; destination: SettingView[];
 }
-export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null; overriddenFields: string[]; origin: "machine" | "user" }
+// Rules are regexes (Rust `regex` dialect: linear time, named groups; NO lookaround or backreferences) on the Source-relative path.
+// Precedence is fixed: Ignore > Keep > Archive > policy default. Lists concatenate: machine rules, then the user's own (origin "user").
+export interface Rule { id: string; kind: "ignore" | "keep" | "archive"; pattern: string; origin: "machine" | "user"; name?: string /* archive: rule name for {rule} */; companion?: string /* keep: data-file path template, e.g. "{dir}/IMG_*.tif" */ }
+export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null; overriddenFields: string[]; origin: "machine" | "user"; rules: Rule[]; groupPattern: string; runPattern: string }
 export interface Problem { severity: "error" | "warning"; keyPath: string; message: string; suggestion?: string }
 export interface ValidationReport { ok: boolean; problems: Problem[] }
 
@@ -111,6 +114,8 @@ export interface Commands {
   validate_config(): Promise<ValidationReport>;
   // Sources and Destination too: `target` "auto" writes Machine Config when the account can, otherwise the user's overrides file
   save_config(patch: Record<string, unknown>, target: "auto"): Promise<ValidationReport & { writtenTo: "machine" | "user" }>;
+  // live pattern check for the rule editor: dialect errors + how many files of the last scan it matches (never returns file names)
+  test_pattern(source: SourceName, pattern: string): Promise<{ ok: boolean; error?: string; matches: number; scanned: number; hasGroup: boolean }>;
   revert_override(key: string): Promise<void>;
   add_source(src: { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null }): Promise<ValidationReport & { writtenTo: "machine" | "user" }>; // name clash with a machine Source is rejected
   remove_source(name: SourceName): Promise<void>; // user-origin Sources only; machine Sources cannot be removed by a user
