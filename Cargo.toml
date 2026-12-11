@@ -43,6 +43,10 @@ zeroize = "1"
 gethostname = "1"
 crc32fast = "1.5"
 regex = "1"
+# The pinned deflate encoder for opt-in compression (docs/spec/packaging.md):
+# an upgrade changes compressed Archive bytes, so it is exact and deliberate
+# (core/tests/deflate.rs pins the bytes and the version).
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 # SFTP stack, pinned exactly (docs/spec/sftp-and-security.md): russh-sftp 4.0
 # is new, so upgrades are deliberate and re-run the container tier.
 russh = "=0.66.1"
@@ -66,6 +70,7 @@ futures-util = { version = "0.3", default-features = false }
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
 zip = { version = "9", default-features = false }
+flate2 = { version = "1.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

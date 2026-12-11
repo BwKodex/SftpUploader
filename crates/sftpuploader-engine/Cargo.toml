@@ -50,7 +50,8 @@ nix.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true
-zip.workspace = true
+zip = { workspace = true, features = ["deflate-flate2"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]

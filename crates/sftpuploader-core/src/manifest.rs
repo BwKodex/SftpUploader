@@ -102,6 +102,9 @@ pub struct ArchiveMember {
     pub size: u64,
     pub sha256: String,
     pub modified: Option<OffsetDateTime>,
+    /// Compressed with the pinned deflate encoder (Manifest
+    /// `compression: "deflate"`); stored otherwise.
+    pub deflated: bool,
 }
 
 /// What kind of object a [`ManifestNode`] is.
@@ -399,6 +402,9 @@ fn write_tree_node<W: Write>(
             json.string("sha256", &member.sha256)?;
             if let Some(modified) = member.modified {
                 json.string("modified", &timestamp(modified))?;
+            }
+            if member.deflated {
+                json.string("compression", "deflate")?;
             }
             json.end_object()?;
         }

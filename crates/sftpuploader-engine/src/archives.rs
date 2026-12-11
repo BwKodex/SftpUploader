@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use sftpuploader_core::archive::PlannedArchive;
 use sftpuploader_core::hash::Sha256Hasher;
 use sftpuploader_core::manifest::ArchiveMember;
+use sftpuploader_core::profile::CompressPatterns;
 use sftpuploader_core::zip::ZipWriter;
 use tokio::io::AsyncReadExt;
 
@@ -93,13 +94,14 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// Builds `archive` from `files` (the planned file list). Returns the reason
-/// on failure.
+/// Builds `archive` from `files` (the planned file list); members matching
+/// `compress` are deflated. Returns the reason on failure.
 pub(crate) async fn build(
     staging: &mut Staging,
     source: &dyn Source,
     files: &[SourceFile],
     archive: &PlannedArchive,
+    compress: &CompressPatterns,
 ) -> Result<BuiltArchive, String> {
     let staged = StagedFile(staging.next_file());
     let file =
@@ -120,8 +122,13 @@ pub(crate) async fn build(
         let changed = || format!("ChangedDuringArchive: {path} changed while it was archived");
         let write_err = |e: io::Error| format!("cannot write the Archive: {e}");
 
-        zip.start_entry(&member.entry_name, listed.size)
-            .map_err(write_err)?;
+        let deflated = compress.matches(path);
+        if deflated {
+            zip.start_deflated_entry(&member.entry_name, listed.size)
+        } else {
+            zip.start_entry(&member.entry_name, listed.size)
+        }
+        .map_err(write_err)?;
         let mut reader = source
             .open_read(path)
             .await
@@ -155,6 +162,7 @@ pub(crate) async fn build(
             size: listed.size,
             sha256: hasher.finish_hex(),
             modified: Some(listed.modified),
+            deflated,
         });
     }
     let (out, size) = zip

@@ -15,6 +15,11 @@
 //!   when there are at least 65,535 entries or the central directory's
 //!   offset or size reaches `0xFFFFFFFF`.
 //!
+//! Members may opt in to compression ([`ZipEntry::deflated`],
+//! [`ZipWriter::start_deflated_entry`]): method 8, raw deflate from the
+//! pinned [`DEFLATE_ENCODER`]. Everything else stays as above, so an Archive
+//! with no compressed member keeps the stored-only bytes exactly.
+//!
 //! The writer never reads the clock or the file system and needs no `Seek`:
 //! it counts the bytes it writes. Hash the output stream to get the Archive's
 //! SHA-256. The writer records the bytes actually written per entry; checking
@@ -24,7 +29,31 @@
 use std::cmp::Ordering;
 use std::io::{self, Read, Write};
 
+use miniz_oxide::deflate::core::CompressorOxide;
+use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+
 use crate::manifest::compare_paths;
+
+/// The deflate encoder compressed members are written with. Pinned exactly
+/// (crate, version, level): the same input then always gives the same
+/// bytes. Changing any of these changes every compressed Archive, which the
+/// next Run then re-uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encoder {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub level: u8,
+}
+
+/// The pinned deflate encoder (`packaging.encoder` in the Manifest).
+pub const DEFLATE_ENCODER: Encoder = Encoder {
+    name: "miniz_oxide",
+    version: "0.9.1",
+    level: 6,
+};
+
+const METHOD_STORED: u16 = 0;
+const METHOD_DEFLATE: u16 = 8;
 
 const LOCAL_HEADER_SIG: u32 = 0x0403_4B50;
 const DATA_DESCRIPTOR_SIG: u32 = 0x0807_4B50;
@@ -57,6 +86,8 @@ pub struct ZipEntry<R> {
     pub name: String,
     pub declared_size: u64,
     pub content: R,
+    /// Written with the pinned deflate encoder rather than stored.
+    pub deflate: bool,
 }
 
 impl<R> ZipEntry<R> {
@@ -65,15 +96,25 @@ impl<R> ZipEntry<R> {
             name: name.into(),
             declared_size,
             content,
+            deflate: false,
         }
+    }
+
+    /// The same member, compressed with the pinned deflate encoder.
+    pub fn deflated(mut self) -> Self {
+        self.deflate = true;
+        self
     }
 }
 
 /// What the writer recorded for a finished entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryInfo {
-    /// Bytes actually written for the entry.
+    /// Content bytes actually written for the entry (uncompressed).
     pub size: u64,
+    /// Bytes the entry's data takes in the Archive (equal to `size` when
+    /// stored).
+    pub compressed_size: u64,
     pub crc32: u32,
 }
 
@@ -84,7 +125,11 @@ pub fn write_archive<W: Write, R: Read>(out: W, mut entries: Vec<ZipEntry<R>>) -
     let mut zip = ZipWriter::new(out);
     let mut buffer = vec![0u8; 256 * 1024];
     for mut entry in entries {
-        zip.start_entry(&entry.name, entry.declared_size)?;
+        if entry.deflate {
+            zip.start_deflated_entry(&entry.name, entry.declared_size)?;
+        } else {
+            zip.start_entry(&entry.name, entry.declared_size)?;
+        }
         loop {
             let read = match entry.content.read(&mut buffer) {
                 Ok(0) => break,
@@ -103,14 +148,17 @@ pub fn write_archive<W: Write, R: Read>(out: W, mut entries: Vec<ZipEntry<R>>) -
 struct CentralRecord {
     name: Vec<u8>,
     zip64: bool,
+    method: u16,
     offset: u64,
     crc32: u32,
     size: u64,
+    compressed_size: u64,
 }
 
 struct OpenEntry {
     record: CentralRecord,
     hasher: crc32fast::Hasher,
+    deflater: Option<Box<CompressorOxide>>,
 }
 
 /// The incremental writer: [`start_entry`](Self::start_entry), write the
@@ -148,8 +196,18 @@ impl<W: Write> ZipWriter<W> {
         Ok(())
     }
 
-    /// Writes the local header of the next entry.
+    /// Writes the local header of the next entry, stored.
     pub fn start_entry(&mut self, name: &str, declared_size: u64) -> io::Result<()> {
+        self.start(name, declared_size, false)
+    }
+
+    /// Writes the local header of the next entry, compressed with the
+    /// pinned [`DEFLATE_ENCODER`].
+    pub fn start_deflated_entry(&mut self, name: &str, declared_size: u64) -> io::Result<()> {
+        self.start(name, declared_size, true)
+    }
+
+    fn start(&mut self, name: &str, declared_size: u64, deflate: bool) -> io::Result<()> {
         if self.open.is_some() {
             return Err(invalid("an entry is still open"));
         }
@@ -165,6 +223,11 @@ impl<W: Write> ZipWriter<W> {
             .map_err(|_| invalid(&format!("entry name '{name}' is longer than 65535 bytes")))?;
         let zip64 = declared_size >= U32_LIMIT;
         let offset = self.position;
+        let method = if deflate {
+            METHOD_DEFLATE
+        } else {
+            METHOD_STORED
+        };
 
         let mut header = Vec::with_capacity(30 + name_bytes.len() + 20);
         header.extend_from_slice(&LOCAL_HEADER_SIG.to_le_bytes());
@@ -177,7 +240,7 @@ impl<W: Write> ZipWriter<W> {
             .to_le_bytes(),
         );
         header.extend_from_slice(&FLAGS.to_le_bytes());
-        header.extend_from_slice(&0u16.to_le_bytes()); // stored
+        header.extend_from_slice(&method.to_le_bytes());
         header.extend_from_slice(&DOS_TIME.to_le_bytes());
         header.extend_from_slice(&DOS_DATE.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes()); // CRC: in the descriptor
@@ -200,38 +263,56 @@ impl<W: Write> ZipWriter<W> {
             record: CentralRecord {
                 name: name_bytes,
                 zip64,
+                method,
                 offset,
                 crc32: 0,
                 size: 0,
+                compressed_size: 0,
             },
             hasher: crc32fast::Hasher::new(),
+            deflater: deflate.then(|| {
+                let mut deflater = Box::<CompressorOxide>::default();
+                deflater.set_format_and_level(DataFormat::Raw, DEFLATE_ENCODER.level);
+                deflater
+            }),
         });
         Ok(())
     }
 
     /// Writes the data descriptor of the open entry.
     pub fn finish_entry(&mut self) -> io::Result<EntryInfo> {
-        let OpenEntry { mut record, hasher } = self
+        let OpenEntry {
+            mut record,
+            hasher,
+            deflater,
+        } = self
             .open
             .take()
             .ok_or_else(|| invalid("no entry is open"))?;
+        if let Some(mut deflater) = deflater {
+            record.compressed_size += self.deflate(&mut deflater, &[], MZFlush::Finish)?;
+        } else {
+            record.compressed_size = record.size;
+        }
         record.crc32 = hasher.finalize();
         let mut descriptor = Vec::with_capacity(24);
         descriptor.extend_from_slice(&DATA_DESCRIPTOR_SIG.to_le_bytes());
         descriptor.extend_from_slice(&record.crc32.to_le_bytes());
         if record.zip64 {
-            descriptor.extend_from_slice(&record.size.to_le_bytes());
+            descriptor.extend_from_slice(&record.compressed_size.to_le_bytes());
             descriptor.extend_from_slice(&record.size.to_le_bytes());
         } else {
-            let size = u32::try_from(record.size).map_err(|_| {
-                invalid("an entry declared below 4 GiB grew beyond it while being written")
-            })?;
-            descriptor.extend_from_slice(&size.to_le_bytes());
+            let grew =
+                || invalid("an entry declared below 4 GiB grew beyond it while being written");
+            let compressed = u32::try_from(record.compressed_size).map_err(|_| grew())?;
+            let size = u32::try_from(record.size).map_err(|_| grew())?;
+            descriptor.extend_from_slice(&compressed.to_le_bytes());
             descriptor.extend_from_slice(&size.to_le_bytes());
         }
         self.put(&descriptor)?;
         let info = EntryInfo {
             size: record.size,
+            compressed_size: record.compressed_size,
             crc32: record.crc32,
         };
         self.central.push(record);
@@ -250,7 +331,7 @@ impl<W: Write> ZipWriter<W> {
             let mut extra = Vec::new();
             if record.zip64 {
                 extra.extend_from_slice(&record.size.to_le_bytes());
-                extra.extend_from_slice(&record.size.to_le_bytes());
+                extra.extend_from_slice(&record.compressed_size.to_le_bytes());
             }
             let offset_in_extra = record.offset >= U32_LIMIT;
             if offset_in_extra {
@@ -270,16 +351,16 @@ impl<W: Write> ZipWriter<W> {
                 .to_le_bytes(),
             );
             header.extend_from_slice(&FLAGS.to_le_bytes());
-            header.extend_from_slice(&0u16.to_le_bytes()); // stored
+            header.extend_from_slice(&record.method.to_le_bytes());
             header.extend_from_slice(&DOS_TIME.to_le_bytes());
             header.extend_from_slice(&DOS_DATE.to_le_bytes());
             header.extend_from_slice(&record.crc32.to_le_bytes());
-            let size_field = if record.zip64 {
-                u32::MAX
+            let (compressed_field, size_field) = if record.zip64 {
+                (u32::MAX, u32::MAX)
             } else {
-                record.size as u32
+                (record.compressed_size as u32, record.size as u32)
             };
-            header.extend_from_slice(&size_field.to_le_bytes());
+            header.extend_from_slice(&compressed_field.to_le_bytes());
             header.extend_from_slice(&size_field.to_le_bytes());
             header.extend_from_slice(&(record.name.len() as u16).to_le_bytes());
             let extra_len = if has_extra { extra.len() + 4 } else { 0 };
@@ -345,18 +426,60 @@ impl<W: Write> ZipWriter<W> {
     }
 }
 
+impl<W: Write> ZipWriter<W> {
+    /// Feeds `input` to a deflater and writes what it produces; returns the
+    /// compressed bytes written. With [`MZFlush::Finish`] it ends the stream.
+    fn deflate(
+        &mut self,
+        deflater: &mut CompressorOxide,
+        mut input: &[u8],
+        flush: MZFlush,
+    ) -> io::Result<u64> {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            let result = miniz_oxide::deflate::stream::deflate(deflater, input, &mut buffer, flush);
+            let status = result
+                .status
+                .map_err(|e| io::Error::other(format!("deflate failed: {e:?}")))?;
+            input = &input[result.bytes_consumed..];
+            self.put(&buffer[..result.bytes_written])?;
+            written += result.bytes_written as u64;
+            let done = match flush {
+                MZFlush::Finish => status == MZStatus::StreamEnd,
+                _ => input.is_empty() && result.bytes_written < buffer.len(),
+            };
+            if done {
+                return Ok(written);
+            }
+        }
+    }
+}
+
 /// Writes content of the open entry.
 impl<W: Write> Write for ZipWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let open = self
+        let mut open = self
             .open
-            .as_mut()
+            .take()
             .ok_or_else(|| invalid("no entry is open"))?;
-        let written = self.out.write(buf)?;
-        open.hasher.update(&buf[..written]);
-        open.record.size += written as u64;
-        self.position += written as u64;
-        Ok(written)
+        let result = match open.deflater.as_mut() {
+            Some(deflater) => self
+                .deflate(deflater, buf, MZFlush::None)
+                .map(|compressed| {
+                    open.record.compressed_size += compressed;
+                    buf.len()
+                }),
+            None => self.out.write(buf).inspect(|&written| {
+                self.position += written as u64;
+            }),
+        };
+        if let Ok(written) = result {
+            open.hasher.update(&buf[..written]);
+            open.record.size += written as u64;
+        }
+        self.open = Some(open);
+        result
     }
 
     fn flush(&mut self) -> io::Result<()> {

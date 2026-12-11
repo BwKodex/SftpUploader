@@ -16,10 +16,13 @@ use std::time::Duration;
 use sftpuploader_core::archive::{NameContext, Plan as ArchivePlan, PlanFile, PlannedArchive};
 use sftpuploader_core::config::{Config, KeyExchange, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
-    ManifestHeader, ManifestNode, Packaging, Problem, RunKind, compare_paths, write_manifest,
+    EncoderInfo, ManifestHeader, ManifestNode, NodeKind, Packaging, Problem, ProfileInfo, RunKind,
+    compare_paths, write_manifest,
 };
 use sftpuploader_core::packaging::Packager;
+use sftpuploader_core::profile::{CompressPatterns, ProfileStore};
 use sftpuploader_core::run::{ExitCode, FileOutcome};
+use sftpuploader_core::zip::DEFLATE_ENCODER;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
@@ -48,6 +51,7 @@ pub(crate) struct RunContext {
     pub progress: watch::Sender<ProgressSnapshot>,
     pub cancel: CancellationToken,
     pub state: Option<StateStore>,
+    pub profiles: Option<ProfileStore>,
 }
 
 /// Why a Run stopped early.
@@ -73,6 +77,16 @@ struct Run {
     watch: Option<tokio::task::JoinHandle<()>>,
     /// The compiled packaging rules of each selected Source, by name.
     packagers: HashMap<String, Packager>,
+    profiles: Option<ProfileStore>,
+    /// The profile and compress patterns of each selected Source, by name.
+    packaging: HashMap<String, SourcePackaging>,
+}
+
+/// What a Source's Packaging Profile adds beyond its rules.
+#[derive(Default)]
+struct SourcePackaging {
+    profile: Option<ProfileInfo>,
+    compress: CompressPatterns,
 }
 
 /// What the plan decided for one listed file.
@@ -99,6 +113,8 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         leftovers: Vec::new(),
         watch: None,
         packagers: HashMap::new(),
+        profiles: ctx.profiles,
+        packaging: HashMap::new(),
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -370,13 +386,33 @@ impl Run {
         };
 
         // Configuration problems surface before anything connects.
-        let selected = self.selected_sources(selection)?;
-        for config in &selected {
-            let packager = Packager::compile(&self.config, config).map_err(|e| {
-                self.warn(Some(&config.name), e.to_string());
+        let mut selected = self.selected_sources(selection)?;
+        for config in &mut selected {
+            let source_name = config.name.clone();
+            let fail = |run: &Self, message: String| {
+                run.warn(Some(&source_name), message);
                 Stop::Exit(ExitCode::ConfigError)
-            })?;
+            };
+            let mut packaging = SourcePackaging::default();
+            if let Some(name) = config.profile.clone() {
+                let loaded = match &self.profiles {
+                    Some(store) => store.load(&name).map_err(|e| fail(self, e.to_string()))?,
+                    None => {
+                        return Err(fail(
+                            self,
+                            format!("packaging profile {name:?}: no profile folder is known"),
+                        ));
+                    }
+                };
+                packaging.compress = CompressPatterns::compile(&loaded.profile.compress_patterns)
+                    .map_err(|e| fail(self, e.to_string()))?;
+                packaging.profile = Some(loaded.info());
+                *config = loaded.profile.apply_to(config);
+            }
+            let packager =
+                Packager::compile(&self.config, config).map_err(|e| fail(self, e.to_string()))?;
             self.packagers.insert(config.name.clone(), packager);
+            self.packaging.insert(config.name.clone(), packaging);
         }
         let mut sources = Vec::new();
         for config in selected {
@@ -927,7 +963,13 @@ impl Run {
         let staging = staging.as_mut().expect("created above");
         let built = tokio::select! {
             _ = self.cancel.cancelled() => return Err(Stop::Exit(ExitCode::Cancelled)),
-            built = archives::build(staging, source, files, archive) => built,
+            built = archives::build(
+                staging,
+                source,
+                files,
+                archive,
+                &self.packaging[source_name].compress,
+            ) => built,
         };
         if let Ok(built) = &built {
             self.emit(RunEvent::ArchiveBuilt {
@@ -1047,8 +1089,18 @@ impl Run {
             supersedes: Vec::new(),
             packaging: Some(Packaging {
                 policy: config.packaging_policy,
-                profile: None,
-                encoder: None,
+                profile: self.packaging.get(source).and_then(|p| p.profile.clone()),
+                encoder: nodes
+                    .iter()
+                    .any(|n| match &n.kind {
+                        NodeKind::Archive { members, .. } => members.iter().any(|m| m.deflated),
+                        NodeKind::File => false,
+                    })
+                    .then(|| EncoderInfo {
+                        name: DEFLATE_ENCODER.name.to_owned(),
+                        version: DEFLATE_ENCODER.version.to_owned(),
+                        level: i64::from(DEFLATE_ENCODER.level),
+                    }),
             }),
         };
         let mut json = Vec::new();

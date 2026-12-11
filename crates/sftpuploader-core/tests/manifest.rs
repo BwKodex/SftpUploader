@@ -61,6 +61,7 @@ fn a_manifest_of_nested_files_and_an_archive_is_valid_and_lists_everything() {
                 size: 11,
                 sha256: HASH_A.into(),
                 modified: Some(datetime!(2026-01-02 03:04:05 UTC)),
+                deflated: false,
             }],
         ),
         ManifestNode::file("data/x/two.bin", 0, HASH_B),
@@ -174,6 +175,7 @@ fn a_legacy_archive_carries_its_rule_and_entry_base_in_tree_and_members() {
             size: 11,
             sha256: HASH_A.into(),
             modified: None,
+            deflated: false,
         }],
     )
     .with_rule("tiles")
@@ -198,6 +200,7 @@ fn a_grouped_archive_carries_its_run_unit_and_group_and_a_run_level_one_no_group
         size: 11,
         sha256: HASH_A.into(),
         modified: None,
+        deflated: false,
     };
     let nodes = vec![
         ManifestNode::archive("run_1/S1.zip", 22, HASH_B, vec![member("run_1/S1.tif")])
@@ -260,4 +263,26 @@ fn the_packaging_object_records_the_policy_and_is_omitted_when_unknown() {
         manifest["packaging"],
         json!({ "policy": "Upload", "encoder": { "name": "deflate-crate", "version": "1.0.0", "level": 6 } })
     );
+}
+
+#[test]
+fn a_compressed_member_is_marked_deflate_and_a_stored_one_is_not() {
+    let member = |path: &str, deflated| ArchiveMember {
+        path: path.into(),
+        size: 11,
+        sha256: HASH_A.into(),
+        modified: None,
+        deflated,
+    };
+    let node = ManifestNode::archive(
+        "_run.zip",
+        22,
+        HASH_B,
+        vec![member("a.txt", true), member("b.jpg", false)],
+    );
+    let manifest = write(&header(true), &[], &[node]);
+    validate(&manifest);
+    let members = &manifest["root"]["children"][0]["members"];
+    assert_eq!(members[0]["compression"], "deflate");
+    assert!(members[1].get("compression").is_none());
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sftpuploader_core::config::Config;
+use sftpuploader_core::profile::ProfileStore;
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
@@ -38,13 +39,25 @@ pub struct EngineDeps {
 pub struct Engine {
     deps: EngineDeps,
     state: Option<StateStore>,
+    profiles: Option<ProfileStore>,
 }
 
 impl Engine {
     /// An engine without Upload State: every Run uploads every file and
     /// nothing is recorded.
     pub fn new(deps: EngineDeps) -> Self {
-        Self { deps, state: None }
+        Self {
+            deps,
+            state: None,
+            profiles: None,
+        }
+    }
+
+    /// Finds the Packaging Profiles Sources name in `profiles`. Without
+    /// one, a Source that names a profile is a configuration error.
+    pub fn with_profiles(mut self, profiles: ProfileStore) -> Self {
+        self.profiles = Some(profiles);
+        self
     }
 
     /// Keeps the Upload State and Run History in `state`: unchanged files
@@ -74,6 +87,7 @@ impl Engine {
                 progress: progress_tx,
                 cancel: cancel.clone(),
                 state: self.state.clone(),
+                profiles: self.profiles.clone(),
             },
         ));
         RunHandle {
