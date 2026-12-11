@@ -1,6 +1,6 @@
 //! The `Remote` seam: the SFTP server.
 //!
-//! One adapter talks SSH (`russh` + `russh-sftp`, ticket #27); another is the
+//! One adapter talks SSH ([`crate::sftp::SftpRemote`]); another is the
 //! in-memory [`crate::fakes::FakeRemote`]. Adapters return [`RemoteError`]s
 //! instead of panicking; the engine decides what a failure means for the Run.
 

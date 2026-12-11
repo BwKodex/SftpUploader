@@ -41,7 +41,12 @@ tokio-util = "0.7"
 async-trait = "0.1"
 zeroize = "1"
 gethostname = "1"
+crc32fast = "1.5"
 regex = "1"
+# SFTP stack, pinned exactly (docs/spec/sftp-and-security.md): russh-sftp 4.0
+# is new, so upgrades are deliberate and re-run the container tier.
+russh = "=0.66.1"
+russh-sftp = "=4.0.0"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 # Secret Store (docs/spec/state-secrets-config.md). aes-gcm 0.10 / hkdf 0.12
 # stay on the sha2 0.10 line used for hashing.
@@ -54,9 +59,15 @@ rpassword = "7"
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
+zip = { version = "9", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The zip writer's CRC-32 runs over every Archive byte; keep it fast in test
+# builds too (the Zip64 tests stream more than 4 GiB).
+[profile.dev.package.crc32fast]
+opt-level = 3
 
 [profile.release]
 lto = "thin"
