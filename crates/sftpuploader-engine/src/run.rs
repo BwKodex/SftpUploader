@@ -96,12 +96,12 @@ impl Engine {
                 run_id,
                 started_at,
                 events: events_tx,
-                progress: progress_tx,
                 cancel: cancel.clone(),
                 state: self.state.clone(),
                 profiles: self.profiles.clone(),
                 host_keys: self.host_keys.clone(),
             },
+            progress_tx,
         ));
         RunHandle {
             run_id,

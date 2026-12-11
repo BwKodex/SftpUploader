@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sftpuploader_core::archive::PlannedArchive;
 use sftpuploader_core::hash::Sha256Hasher;
@@ -23,7 +24,7 @@ use crate::source::{Source, SourceFile};
 /// The Run's own subfolder of the Staging Folder, removed when dropped.
 pub(crate) struct Staging {
     dir: PathBuf,
-    next: u64,
+    next: AtomicU64,
 }
 
 impl Staging {
@@ -35,13 +36,16 @@ impl Staging {
             .unwrap_or_else(|| std::env::temp_dir().join("sftpuploader-staging"));
         let dir = base.join(run_id.hyphenated().to_string());
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, next: 0 })
+        Ok(Self {
+            dir,
+            next: AtomicU64::new(0),
+        })
     }
 
     /// A fresh file name inside the Run's folder.
-    fn next_file(&mut self) -> PathBuf {
-        self.next += 1;
-        self.dir.join(format!("{}.zip", self.next))
+    fn next_file(&self) -> PathBuf {
+        let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        self.dir.join(format!("{n}.zip"))
     }
 }
 
@@ -97,7 +101,7 @@ impl<W: Write> Write for HashingWriter<W> {
 /// Builds `archive` from `files` (the planned file list); members matching
 /// `compress` are deflated. Returns the reason on failure.
 pub(crate) async fn build(
-    staging: &mut Staging,
+    staging: &Staging,
     source: &dyn Source,
     files: &[SourceFile],
     archive: &PlannedArchive,

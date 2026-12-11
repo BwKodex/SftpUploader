@@ -38,7 +38,7 @@ data-encoding.workspace = true
 rusqlite.workspace = true
 rusty-s3.workspace = true
 reqwest.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 aes-gcm.workspace = true
 hkdf.workspace = true

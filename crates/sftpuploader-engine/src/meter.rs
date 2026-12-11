@@ -176,6 +176,13 @@ impl Meter {
         self.publish();
     }
 
+    /// Drops a transfer that will be attempted again: neither its bytes nor
+    /// the file count as done.
+    pub(crate) fn abandon(&self, transfer: TransferId) {
+        self.lock().active.retain(|a| a.id != transfer.0);
+        self.publish();
+    }
+
     /// Publishes the final, clearing snapshot and stops the ticker.
     pub(crate) fn finish(&self) {
         self.stop.cancel();
