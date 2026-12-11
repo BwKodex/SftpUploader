@@ -1,4 +1,4 @@
-//! The deterministic, stored-only zip writer used for Archives.
+//! The deterministic zip writer used for Archives (stored by default).
 //!
 //! The same members always give the same bytes, and those bytes match the
 //! earlier .NET tool's stored-only Archives:

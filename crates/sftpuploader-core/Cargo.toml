@@ -25,14 +25,13 @@ uuid.workspace = true
 crc32fast.workspace = true
 regex.workspace = true
 miniz_oxide.workspace = true
+zip.workspace = true
+# Only to give zip's deflate reader its pure-Rust backend.
+flate2.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true
 tempfile.workspace = true
-# deflate-flate2 + the pure-Rust backend: an independent reader for the
-# compressed members.
-zip = { workspace = true, features = ["deflate-flate2"] }
-flate2 = { workspace = true, features = ["rust_backend"] }
 
 [lints]
 workspace = true

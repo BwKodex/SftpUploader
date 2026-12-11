@@ -6,6 +6,7 @@ pub mod hash;
 pub mod manifest;
 pub mod packaging;
 pub mod profile;
+pub mod restore;
 pub mod run;
 pub mod zip;
 
