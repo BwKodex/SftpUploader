@@ -685,6 +685,9 @@ impl Run {
         self.meter.add_planned(count, bytes);
 
         self.phase(Phase::Uploading, Some(name));
+        let marker = self
+            .mark_in_progress(name, &remote_dir, workers.main())
+            .await;
         let delivered = self
             .transfer_items(
                 &transfer::SourceJob {
@@ -713,8 +716,11 @@ impl Run {
             deferred,
             nodes,
         };
-        self.upload_manifest(config, &remote_dir, kind, content, workers.main())
+        self.upload_manifests(config, &remote_dir, kind, content, workers.main())
             .await;
+        if let Some(marker) = marker {
+            self.clear_in_progress(name, &marker, workers.main()).await;
+        }
         Ok(())
     }
 

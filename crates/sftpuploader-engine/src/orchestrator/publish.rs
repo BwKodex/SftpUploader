@@ -2,9 +2,12 @@
 //! name, the check of unchanged files against the server, and the Tool
 //! files (the Manifest).
 
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use sftpuploader_core::config::{SourceConfig, join_remote};
+use sftpuploader_core::config::{RemoteAccess, SourceConfig, join_remote};
 use sftpuploader_core::manifest::{
     EncoderInfo, ManifestHeader, ManifestNode, NodeKind, Packaging, Problem, RunKind,
     write_manifest,
@@ -15,13 +18,13 @@ use tokio_util::io::SyncIoBridge;
 
 use super::transfer::{AttemptError, Uploaded, Worker, ensure_dir, put};
 use super::{Plan, Run, Step};
-use crate::remote::{AckedBytes, RemoteError, RemoteSession};
+use crate::remote::{AckedBytes, RemoteError, RemoteErrorKind, RemoteSession};
 use crate::run::RunEvent;
 use crate::source::SourceFile;
 use crate::verify::{Unverifiable, Verdict, Verifier};
 
-/// Pipe buffer between the Manifest writer and its upload.
-const MANIFEST_PIPE_BYTES: usize = 64 * 1024;
+/// Pipe buffer between a Tool file's writer and its upload.
+const TOOL_FILE_PIPE_BYTES: usize = 64 * 1024;
 
 /// What a Source's Manifest lists, owned by the writer thread.
 pub(super) struct ManifestContent {
@@ -168,10 +171,11 @@ impl Run {
         Ok(())
     }
 
-    /// Streams the Manifest to the Destination while it is written: the
-    /// writer runs on a blocking thread into a bounded pipe, so a large
-    /// Source's Manifest never sits in memory whole.
-    pub(super) async fn upload_manifest(
+    /// Uploads the Source's Manifest and, with `manifest.write_flat`, its
+    /// Flat Manifest. Each is streamed while it is written: the writer runs
+    /// on a blocking thread into a bounded pipe, so a large Source's
+    /// Manifest never sits in memory whole.
+    pub(super) async fn upload_manifests(
         &self,
         config: &SourceConfig,
         remote_dir: &str,
@@ -180,14 +184,6 @@ impl Run {
         worker: &mut Worker,
     ) {
         let source = config.name.as_str();
-        let json_name = self.config.manifest.json_name.clone();
-        let tool_file = |outcome, reason| RunEvent::ToolFile {
-            source: source.to_owned(),
-            name: json_name.clone(),
-            outcome,
-            reason,
-        };
-        self.emit(tool_file(FileOutcome::Uploading, None));
         let header = ManifestHeader {
             source: source.to_owned(),
             complete: content.failures.is_empty() && content.deferred.is_empty(),
@@ -215,7 +211,52 @@ impl Run {
                     }),
             }),
         };
-        let target = join_remote(remote_dir, &json_name);
+        let content = Arc::new(content);
+        let json = content.clone();
+        self.upload_tool_file(
+            source,
+            remote_dir,
+            &self.config.manifest.json_name,
+            worker,
+            move |out| {
+                write_manifest(out, &header, &json.failures, &json.deferred, || {
+                    json.nodes.iter()
+                })
+            },
+        )
+        .await;
+        if self.config.manifest.write_flat {
+            self.upload_tool_file(
+                source,
+                remote_dir,
+                &self.config.manifest.flat_name,
+                worker,
+                move |out| write_flat_manifest(out, &content.nodes),
+            )
+            .await;
+        }
+    }
+
+    /// Uploads one Tool file whose bytes `write` produces, reporting its
+    /// outcome. A failure fails the Run (exit 1) but nothing else.
+    async fn upload_tool_file<F>(
+        &self,
+        source: &str,
+        remote_dir: &str,
+        name: &str,
+        worker: &mut Worker,
+        write: F,
+    ) where
+        F: FnOnce(&mut dyn Write) -> std::io::Result<()> + Send + 'static,
+    {
+        let tool_file = |outcome, reason| RunEvent::ToolFile {
+            source: source.to_owned(),
+            name: name.to_owned(),
+            outcome,
+            reason,
+        };
+        self.emit(tool_file(FileOutcome::Uploading, None));
+        let target = join_remote(remote_dir, name);
         let acked = AckedBytes::new();
         let strategy = self.config.sftp.upload_strategy;
         let Worker {
@@ -224,23 +265,21 @@ impl Run {
         } = worker;
         let result = async {
             ensure_dir(session.as_mut(), known_dirs, remote_dir).await?;
-            let (mut reader, writer) = tokio::io::duplex(MANIFEST_PIPE_BYTES);
+            let (mut reader, writer) = tokio::io::duplex(TOOL_FILE_PIPE_BYTES);
             let handle = tokio::runtime::Handle::current();
             let writing = tokio::task::spawn_blocking(move || {
-                let out = SyncIoBridge::new_with_handle(writer, handle);
-                write_manifest(out, &header, &content.failures, &content.deferred, || {
-                    content.nodes.iter()
-                })
+                let mut out =
+                    std::io::BufWriter::new(SyncIoBridge::new_with_handle(writer, handle));
+                write(&mut out)?;
+                out.flush()
             });
             let uploaded = put(session.as_mut(), &target, &mut reader, strategy, &acked).await;
             // An upload that stopped early closes the pipe, which ends the writer.
             drop(reader);
             let written = writing
                 .await
-                .map_err(|e| RemoteError::failed(format!("writing the Manifest: {e}")))
-                .and_then(|r| {
-                    r.map_err(|e| RemoteError::failed(format!("writing the Manifest: {e}")))
-                });
+                .map_err(|e| RemoteError::failed(format!("writing {name}: {e}")))
+                .and_then(|r| r.map_err(|e| RemoteError::failed(format!("writing {name}: {e}"))));
             uploaded?;
             written
         }
@@ -248,10 +287,86 @@ impl Run {
         match result {
             Ok(()) => self.emit(tool_file(FileOutcome::Succeeded, None)),
             Err(e) => {
-                self.other_failure
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.other_failure.store(true, Ordering::Relaxed);
                 self.emit(tool_file(FileOutcome::Failed, Some(e.message)));
             }
         }
     }
+
+    /// Writes the (empty) In-progress Marker
+    /// (`<json_name><in_progress_suffix>`) before a Source uploads, removing
+    /// any a stopped Run left. Skipped when the account cannot delete: on a
+    /// Destination configured write-only, or when the server refuses the
+    /// removal. Returns its path when written; a failure is a warning.
+    pub(super) async fn mark_in_progress(
+        &self,
+        source: &str,
+        remote_dir: &str,
+        worker: &mut Worker,
+    ) -> Option<String> {
+        if self.config.sftp.remote_access == RemoteAccess::WriteOnly {
+            return None;
+        }
+        let manifest = &self.config.manifest;
+        let target = join_remote(
+            remote_dir,
+            &format!("{}{}", manifest.json_name, manifest.in_progress_suffix),
+        );
+        // Empty: its presence is the message.
+        let written = async {
+            ensure_dir(worker.session.as_mut(), &mut worker.known_dirs, remote_dir).await?;
+            match worker.session.delete(&target).await {
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        RemoteErrorKind::Denied | RemoteErrorKind::Unsupported
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+            worker
+                .session
+                .upload(&target, &mut tokio::io::empty(), &AckedBytes::new())
+                .await
+                .map(|()| true)
+        };
+        let written = tokio::select! {
+            _ = self.ctx.cancel.cancelled() => return None,
+            written = written => written,
+        };
+        match written {
+            Ok(true) => Some(target),
+            Ok(false) => None,
+            Err(e) => {
+                self.warn(
+                    Some(source),
+                    format!("cannot write the In-progress Marker {target}: {e}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Removes the In-progress Marker once the Source's Manifests are up.
+    pub(super) async fn clear_in_progress(&self, source: &str, marker: &str, worker: &mut Worker) {
+        match worker.session.delete(marker).await {
+            Ok(()) => {}
+            Err(e) if e.kind == RemoteErrorKind::NotFound => {}
+            Err(e) => self.warn(
+                Some(source),
+                format!("cannot remove the In-progress Marker {marker}: {e}"),
+            ),
+        }
+    }
+}
+
+/// The Flat Manifest: `sha256sum -c` lines for the objects on the server
+/// (plain files and Archives, never Archive members), in Manifest order.
+fn write_flat_manifest(out: &mut dyn Write, nodes: &[ManifestNode]) -> std::io::Result<()> {
+    for node in nodes {
+        writeln!(out, "{}  {}", node.sha256, node.path)?;
+    }
+    Ok(())
 }

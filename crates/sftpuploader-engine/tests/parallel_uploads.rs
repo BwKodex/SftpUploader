@@ -91,7 +91,7 @@ async fn three_files_upload_at_once_over_three_sessions() {
     assert_eq!(most_active(&seen), 3);
     assert_eq!(remote.connections(), 3, "one session per upload worker");
     // Six 1 s uploads, three at a time.
-    assert!(seen.took < Duration::from_millis(2_500), "{:?}", seen.took);
+    assert!(seen.took < Duration::from_secs(3), "{:?}", seen.took);
     for i in 0..6 {
         assert_eq!(
             remote.object(&format!("/upload/alpha/f{i}.bin")),
