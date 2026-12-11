@@ -53,9 +53,9 @@ let store: Store = {
       lock("scan.min_file_age_seconds", 60, "default"), lock("report.format", "csv", "user"),
       lock("ui.theme", "system", "user"), lock("logging.level", "info", "user") ],
     sources: [
-      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [] },
-      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [] },
-      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null, overriddenFields: [] } ],
+      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine" },
+      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [], origin: "machine" },
+      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null, overriddenFields: [], origin: "machine" } ],
     destination: [ lock("sftp.host", "sftp.example.org", "machine"), lock("sftp.port", 22, "machine"), lock("sftp.user", "uploader", "machine"), lock("sftp.auth", "password", "machine") ],
   },
   secrets: [ { name: "SFTP_PASSWORD", set: true, viaEnv: false }, { name: "SFTP_KEY_PASSPHRASE", set: false, viaEnv: false } ],
@@ -132,6 +132,10 @@ export const mock = {
     const ap = (s: C.SettingView) => (!s.locked && s.key in draft ? { ...s, value: draft[s.key], layer: "user" as C.Layer } : s);
     store.config = { ...store.config, settings: store.config.settings.map(ap), destination: store.config.destination.map(ap),
       sources: store.config.sources.map((s) => { const f = ["directory", "remotePath"].filter((k) => `source.${s.name}.${k}` in draft); const o = { ...s, overriddenFields: [...new Set([...s.overriddenFields, ...f])] }; f.forEach((k) => ((o as unknown as Record<string, unknown>)[k] = draft[`source.${s.name}.${k}`])); return o; }) }; emit(); },
+  addSource(s: { name: string; directory: string; remotePath: string; policy: "upload" | "archive" }) {
+    if (!s.name || store.config.sources.some((x) => x.name === s.name)) return false;
+    store.config = { ...store.config, sources: [...store.config.sources, { ...s, profile: null, overriddenFields: [], origin: store.config.machineConfigWritable ? "machine" : "user" }] }; emit(); return true; },
+  removeSource(name: string) { store.config = { ...store.config, sources: store.config.sources.filter((x) => !(x.name === name && x.origin === "user")) }; emit(); },
   revert(key: string) {
     const rv = (s: C.SettingView) => (s.key === key && s.machineValue !== undefined ? { ...s, value: s.machineValue, layer: "machine" as C.Layer } : s);
     store.config = { ...store.config, destination: store.config.destination.map(rv), settings: store.config.settings.map(rv) }; emit(); },

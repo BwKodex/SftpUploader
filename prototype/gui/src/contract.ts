@@ -77,7 +77,7 @@ export interface ConfigView {
   settings: SettingView[];                 // flat, key = TOML path e.g. "upload.concurrency"
   sources: SourceView[]; destination: SettingView[];
 }
-export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null; overriddenFields: string[] }
+export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null; overriddenFields: string[]; origin: "machine" | "user" }
 export interface Problem { severity: "error" | "warning"; keyPath: string; message: string; suggestion?: string }
 export interface ValidationReport { ok: boolean; problems: Problem[] }
 
@@ -112,6 +112,8 @@ export interface Commands {
   // Sources and Destination too: `target` "auto" writes Machine Config when the account can, otherwise the user's overrides file
   save_config(patch: Record<string, unknown>, target: "auto"): Promise<ValidationReport & { writtenTo: "machine" | "user" }>;
   revert_override(key: string): Promise<void>;
+  add_source(src: { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null }): Promise<ValidationReport & { writtenTo: "machine" | "user" }>; // name clash with a machine Source is rejected
+  remove_source(name: SourceName): Promise<void>; // user-origin Sources only; machine Sources cannot be removed by a user
   // secrets (names only ever leave the backend)
   list_secrets(): Promise<{ name: string; set: boolean; viaEnv: boolean }[]>;
   set_secret(name: string, value: string): Promise<void>;

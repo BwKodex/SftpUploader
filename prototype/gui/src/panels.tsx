@@ -128,7 +128,8 @@ export function SettingsPanel() {
       <table><tbody>{cfg.sources.map((s) => { const f = (k: "directory" | "remotePath") => `source.${s.name}.${k}`; return (<tr key={s.name}><td><b>{s.name}</b></td>
         <td><input className="mono" value={String(f("directory") in draft ? draft[f("directory")] : s.directory)} onChange={(e) => setDraft({ ...draft, [f("directory")]: e.target.value })} /></td>
         <td><input className="mono" value={String(f("remotePath") in draft ? draft[f("remotePath")] : s.remotePath)} onChange={(e) => setDraft({ ...draft, [f("remotePath")]: e.target.value })} /></td>
-        <td><Badge>{s.policy}</Badge></td><td>{s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
+        <td><Badge>{s.policy}</Badge></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
+      <AddSource writable={cfg.machineConfigWritable} />
       <h3>Your settings</h3>
       <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable draft={draft} setDraft={setDraft} />)}</div>
       <h3>Secrets <Badge>names only — values never shown</Badge></h3>
@@ -140,6 +141,13 @@ export function SettingsPanel() {
       <div className="row"><button>Validate</button><button>Test connection</button><span className="muted">kex preference: prefer post-quantum, warn if classical</span></div>
     </div>
   );
+}
+function AddSource({ writable }: { writable: boolean }) {
+  const [f, setF] = useState({ name: "", directory: "", remotePath: "", policy: "upload" as "upload" | "archive" }); const [err, setErr] = useState("");
+  return (<div className="card"><div className="row"><b>Add Source</b><span className="muted">{writable ? "saved to Machine Config (shared by all users)" : "saved to your overrides — only you will see it"}</span></div>
+    <div className="row"><input placeholder="name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /><input placeholder="local directory" value={f.directory} onChange={(e) => setF({ ...f, directory: e.target.value })} /><input placeholder="remote path" value={f.remotePath} onChange={(e) => setF({ ...f, remotePath: e.target.value })} />
+      <select value={f.policy} onChange={(e) => setF({ ...f, policy: e.target.value as "upload" | "archive" })}><option value="upload">upload as-is</option><option value="archive">archive</option></select>
+      <button className="primary" disabled={!f.name || !f.directory || !f.remotePath} onClick={() => { if (mock.addSource(f)) { setF({ ...f, name: "", directory: "", remotePath: "" }); setErr(""); } else setErr("A Source with that name already exists"); }}>Add</button></div>{err && <div className="bad">{err}</div>}</div>);
 }
 function Setting({ s, editable, draft, setDraft }: { s: C.SettingView; editable?: boolean; draft?: Record<string, unknown>; setDraft?: (d: Record<string, unknown>) => void }) {
   return (<><label className="mono">{s.key}</label>
