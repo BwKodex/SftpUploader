@@ -95,6 +95,17 @@ pub fn log_run_event(event: &RunEvent) {
             "{source}: planned {} files",
             files.len()
         ),
+        RunEvent::HostKeyPrompt {
+            host, port, sha256, ..
+        } => tracing::warn!(
+            target: "sftpuploader::run",
+            "unknown host key for {host}:{port} ({sha256}); waiting for a decision"
+        ),
+        RunEvent::HostKeyDecided { accepted } => tracing::info!(
+            target: "sftpuploader::run",
+            "host key {}",
+            if *accepted { "trusted" } else { "rejected" }
+        ),
         RunEvent::PlanSummary { .. } => {
             tracing::debug!(target: "sftpuploader::run", "Plan Summary ready")
         }

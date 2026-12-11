@@ -11,6 +11,7 @@ pub mod data_dir;
 pub mod diagnostics;
 pub mod fakes;
 mod hashing;
+pub mod host_key;
 pub mod logging;
 mod meter;
 mod orchestrator;
