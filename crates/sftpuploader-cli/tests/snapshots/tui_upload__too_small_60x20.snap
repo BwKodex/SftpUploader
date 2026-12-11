@@ -1,0 +1,16 @@
+---
+source: crates/sftpuploader-cli/tests/tui_upload.rs
+expression: "f.screen(60, 20)"
+---
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                     Terminal too small                     
+                            60x20                           
+                         needs 80x24                        
+                        Input paused

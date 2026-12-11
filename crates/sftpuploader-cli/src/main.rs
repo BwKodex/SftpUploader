@@ -18,7 +18,7 @@ use sftpuploader_engine::source::DefaultSourceFactory;
 /// Configuration or environment error (docs/spec/parity-and-cli.md).
 const EXIT_CONFIG: u8 = 2;
 const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
-                     [--headless | --validate-config | --list-runs | --init-data-dir \
+                     [--headless | --tui | --validate-config | --list-runs | --init-data-dir \
                      | --list-secrets | --set-secret <name> | --clear-secret <name>] \
                      [--config <path>] [--data-dir <path>] [--log-level <level>]";
 
@@ -26,6 +26,7 @@ const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
 #[derive(Default)]
 struct Args {
     headless: bool,
+    tui: bool,
     validate_config: bool,
     list_runs: bool,
     init_data_dir: bool,
@@ -44,6 +45,7 @@ fn parse(args: &[String]) -> Option<Args> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--headless" => parsed.headless = true,
+            "--tui" => parsed.tui = true,
             "--validate-config" => parsed.validate_config = true,
             "--list-runs" => parsed.list_runs = true,
             "--init-data-dir" => parsed.init_data_dir = true,
@@ -59,6 +61,7 @@ fn parse(args: &[String]) -> Option<Args> {
     }
     let actions = [
         parsed.headless,
+        parsed.tui,
         parsed.validate_config,
         parsed.list_runs,
         parsed.init_data_dir,
@@ -109,6 +112,16 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_CONFIG);
     };
     let inputs = parsed.config_inputs();
+    if parsed.tui {
+        // The terminal UI owns the terminal: nothing goes to stdout.
+        let code = sftpuploader_cli::tui::run_tui(
+            inputs,
+            deps(),
+            sftpuploader_cli::tui::PageId::Upload,
+            &mut std::io::stderr(),
+        );
+        return ExitCode::from(code);
+    }
     if let Some(code) = secrets_action(&parsed, &inputs) {
         return ExitCode::from(code);
     }

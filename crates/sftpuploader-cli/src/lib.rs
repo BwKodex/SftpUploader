@@ -2,6 +2,7 @@
 //! can drive it with fakes behind the engine seams.
 
 pub mod secrets;
+pub mod tui;
 
 use std::io::Write;
 use std::path::Path;
@@ -158,7 +159,7 @@ fn headless(
 
 /// Takes the run lock of an existing Data Directory and opens its Upload
 /// State.
-fn open_data_dir(dir: &Path) -> Result<(RunLock, StateStore), (ExitCode, String)> {
+pub(crate) fn open_data_dir(dir: &Path) -> Result<(RunLock, StateStore), (ExitCode, String)> {
     if !dir.is_dir() {
         return Err((ExitCode::ConfigError, missing_data_dir(dir)));
     }
