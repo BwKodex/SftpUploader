@@ -1,0 +1,358 @@
+//! The engine API every surface uses (docs/spec/ui.md):
+//! `Engine::start(RunRequest) -> RunHandle`, then `events()` (lossless,
+//! ordered, coarse), `progress()` (lossy, latest wins, about 4 Hz),
+//! `cancel()` and `join() -> RunResult` (with the exit code).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sftpuploader_core::config::Config;
+use sftpuploader_core::run::{ExitCode, FileOutcome};
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::clock::Clock;
+use crate::orchestrator;
+use crate::remote::Remote;
+use crate::secrets::SecretProvider;
+use crate::source::SourceFactory;
+
+pub type RunId = Uuid;
+
+/// The adapters behind the four seams. Surfaces build this once.
+#[derive(Clone)]
+pub struct EngineDeps {
+    pub remote: Arc<dyn Remote>,
+    pub sources: Arc<dyn SourceFactory>,
+    pub clock: Arc<dyn Clock>,
+    pub secrets: Arc<dyn SecretProvider>,
+}
+
+/// Starts Runs. Cheap to clone.
+#[derive(Clone)]
+pub struct Engine {
+    deps: EngineDeps,
+}
+
+impl Engine {
+    pub fn new(deps: EngineDeps) -> Self {
+        Self { deps }
+    }
+
+    /// Starts a Run on the current Tokio runtime and returns at once.
+    ///
+    /// # Panics
+    /// Outside a Tokio runtime.
+    pub fn start(&self, request: RunRequest) -> RunHandle {
+        let run_id = Uuid::new_v4();
+        let started_at = self.deps.clock.now();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (progress_tx, progress_rx) = watch::channel(ProgressSnapshot::starting(run_id));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(orchestrator::run(
+            self.deps.clone(),
+            request,
+            orchestrator::RunContext {
+                run_id,
+                started_at,
+                events: events_tx,
+                progress: progress_tx,
+                cancel: cancel.clone(),
+            },
+        ));
+        RunHandle {
+            run_id,
+            started_at,
+            clock: self.deps.clock.clone(),
+            events: Some(events_rx),
+            progress: progress_rx,
+            cancel,
+            task,
+        }
+    }
+}
+
+/// What to run.
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    /// The merged configuration for this Run.
+    pub config: Config,
+    pub mode: RunMode,
+    pub sources: SourceSelection,
+}
+
+impl RunRequest {
+    /// An upload Run over every enabled Source.
+    pub fn upload(config: Config) -> Self {
+        Self {
+            config,
+            mode: RunMode::Upload,
+            sources: SourceSelection::All,
+        }
+    }
+}
+
+/// Dry Run, Scan and Retry are modes of a Run. Only `Upload` is implemented
+/// so far; the others end with [`ExitCode::ConfigError`] and a warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum RunMode {
+    Upload,
+    DryRun,
+    Scan,
+    /// Upload only the files that failed in the Run `retry_of`.
+    #[serde(rename_all = "camelCase")]
+    Retry {
+        retry_of: RunId,
+    },
+}
+
+/// Which Sources a Run covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceSelection {
+    /// Every enabled Source.
+    All,
+    /// These Sources, by name (enabled or not).
+    Only(Vec<String>),
+}
+
+/// Coarse steps of a Run, reported in events and progress snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    Starting,
+    Connecting,
+    Scanning,
+    Planning,
+    Uploading,
+    Verifying,
+    Manifest,
+    Finished,
+}
+
+/// The lossless event stream: everything History and the Report need, never
+/// one event per byte. Ends with exactly one `Finished` (unless the Run
+/// panicked; `join` then reports exit code 70).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum RunEvent {
+    #[serde(rename_all = "camelCase")]
+    Started {
+        run_id: RunId,
+        mode: RunMode,
+        #[serde(with = "time::serde::rfc3339")]
+        at: OffsetDateTime,
+    },
+    /// `source` is `None` for Run-wide phases (connecting, finished).
+    #[serde(rename_all = "camelCase")]
+    Phase {
+        source: Option<String>,
+        phase: Phase,
+    },
+    #[serde(rename_all = "camelCase")]
+    Scanned {
+        source: String,
+        files: u64,
+        bytes: u64,
+    },
+    /// A file's outcome changed. Final outcomes carry `reason` (Failed,
+    /// Skipped) and, for Succeeded, `bytes_sent` and `upload_time`.
+    #[serde(rename_all = "camelCase")]
+    FileOutcome {
+        source: String,
+        path: String,
+        outcome: FileOutcome,
+        reason: Option<String>,
+        bytes_sent: Option<u64>,
+        upload_time: Option<Duration>,
+    },
+    /// A Tool file (the Manifest, the Flat Manifest) changed outcome.
+    #[serde(rename_all = "camelCase")]
+    ToolFile {
+        source: String,
+        name: String,
+        outcome: FileOutcome,
+        reason: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Warning {
+        source: Option<String>,
+        message: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Finished { result: RunResult },
+}
+
+/// File counts of a Run (Source files only, never Tool files).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Totals {
+    pub succeeded: u64,
+    pub skipped: u64,
+    pub failed: u64,
+}
+
+/// How a Run ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    pub run_id: RunId,
+    pub exit_code: ExitCode,
+    pub totals: Totals,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+}
+
+/// One file or Archive uploading now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTransfer {
+    pub source: String,
+    pub path: String,
+    pub bytes_acked: u64,
+    pub bytes_total: u64,
+    /// Upload Speed in bytes per second; `None` until two samples exist.
+    pub speed: Option<f64>,
+}
+
+/// The lossy progress snapshot, published about 4 times a second (and on
+/// phase changes). The last one of a Run has phase `Finished` and no active
+/// transfers, which clears any speed display.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSnapshot {
+    pub run_id: RunId,
+    pub phase: Phase,
+    pub source: Option<String>,
+    pub files_done: u64,
+    pub files_total: u64,
+    /// Acknowledged bytes: finished files plus what active uploads have.
+    pub bytes_acked: u64,
+    pub bytes_total: u64,
+    pub active: Vec<ActiveTransfer>,
+    /// Sum of the active transfers' speeds; `None` when none has one.
+    pub total_speed: Option<f64>,
+}
+
+impl ProgressSnapshot {
+    pub(crate) fn starting(run_id: RunId) -> Self {
+        Self {
+            run_id,
+            phase: Phase::Starting,
+            source: None,
+            files_done: 0,
+            files_total: 0,
+            bytes_acked: 0,
+            bytes_total: 0,
+            active: Vec::new(),
+            total_speed: None,
+        }
+    }
+}
+
+/// A running Run.
+pub struct RunHandle {
+    run_id: RunId,
+    started_at: OffsetDateTime,
+    clock: Arc<dyn Clock>,
+    events: Option<mpsc::UnboundedReceiver<RunEvent>>,
+    progress: watch::Receiver<ProgressSnapshot>,
+    cancel: CancellationToken,
+    task: JoinHandle<RunResult>,
+}
+
+impl RunHandle {
+    pub fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
+    /// The lossless, ordered event stream. There is one consumer: the first
+    /// call takes the stream, later calls get an empty one. Events are
+    /// buffered (unbounded) until read, also after the Run has finished.
+    pub fn events(&mut self) -> RunEvents {
+        match self.events.take() {
+            Some(rx) => RunEvents { rx },
+            None => {
+                let (_, rx) = mpsc::unbounded_channel();
+                RunEvents { rx }
+            }
+        }
+    }
+
+    /// A watcher of the latest progress snapshot. Any number may exist; a
+    /// slow watcher only misses snapshots, it never slows the Run.
+    pub fn progress(&self) -> ProgressWatch {
+        ProgressWatch {
+            rx: self.progress.clone(),
+        }
+    }
+
+    /// Asks the Run to stop; it ends with exit code 130 as soon as the
+    /// current remote operation is abandoned.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// A token that cancels this Run, for handing to another task.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Waits for the Run to end. A panic inside the Run becomes exit code 70.
+    pub async fn join(self) -> RunResult {
+        match self.task.await {
+            Ok(result) => result,
+            Err(_) => RunResult {
+                run_id: self.run_id,
+                exit_code: ExitCode::Internal,
+                totals: Totals::default(),
+                started_at: self.started_at,
+                finished_at: self.clock.now(),
+            },
+        }
+    }
+}
+
+/// See [`RunHandle::events`].
+pub struct RunEvents {
+    rx: mpsc::UnboundedReceiver<RunEvent>,
+}
+
+impl RunEvents {
+    /// The next event; `None` once the Run has ended and all were read.
+    pub async fn recv(&mut self) -> Option<RunEvent> {
+        self.rx.recv().await
+    }
+
+    /// The next event if one is waiting.
+    pub fn try_recv(&mut self) -> Option<RunEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// See [`RunHandle::progress`].
+#[derive(Clone)]
+pub struct ProgressWatch {
+    rx: watch::Receiver<ProgressSnapshot>,
+}
+
+impl ProgressWatch {
+    /// The latest snapshot.
+    pub fn latest(&self) -> ProgressSnapshot {
+        self.rx.borrow().clone()
+    }
+
+    /// Waits for a snapshot newer than the last one seen; `None` once the
+    /// Run has ended and the final snapshot was seen.
+    pub async fn changed(&mut self) -> Option<ProgressSnapshot> {
+        self.rx.changed().await.ok()?;
+        Some(self.rx.borrow_and_update().clone())
+    }
+}

@@ -1,3 +1,23 @@
 //! Async orchestration and real adapters for SftpUploader.
+//!
+//! Surfaces use [`Engine::start`] and the returned [`RunHandle`]. The engine
+//! reaches the outside world only through the four seams: [`remote::Remote`],
+//! [`source::Source`] (built by a [`source::SourceFactory`]), [`clock::Clock`]
+//! and [`secrets::SecretProvider`]. [`fakes`] has an in-memory adapter for each.
 
+pub mod clock;
+pub mod fakes;
+mod hashing;
+mod meter;
+mod orchestrator;
+pub mod remote;
+mod run;
+pub mod secrets;
+pub mod source;
+
+pub use run::{
+    ActiveTransfer, Engine, EngineDeps, Phase, ProgressSnapshot, ProgressWatch, RunEvent,
+    RunEvents, RunHandle, RunId, RunMode, RunRequest, RunResult, SourceSelection, Totals,
+};
 pub use sftpuploader_core::TOOL_VERSION;
+pub use sftpuploader_core::run::{ExitCode, FileOutcome};

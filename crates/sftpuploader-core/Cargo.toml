@@ -14,5 +14,17 @@ default = []
 container-tests = []
 scale-tests = []
 
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+
 [lints]
 workspace = true

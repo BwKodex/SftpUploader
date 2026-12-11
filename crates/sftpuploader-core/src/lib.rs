@@ -1,5 +1,10 @@
 //! Pure logic for SftpUploader: no network, no database.
 
+pub mod config;
+pub mod hash;
+pub mod manifest;
+pub mod run;
+
 /// The tool version (CalVer `YYYY.M.MICRO`), taken from the workspace
 /// `Cargo.toml`. This is the value written as the Manifest `toolVersion` and
 /// printed by `sftpuploader --version`.
