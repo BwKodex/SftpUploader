@@ -156,6 +156,55 @@ fn one_save_writes_the_whole_batch_and_keeps_comments() {
 }
 
 #[test]
+fn a_source_card_saves_ignore_scan_and_post_upload_move_settings() {
+    let world = World::new();
+    let done = world.dir.path().join("done");
+    let outcome = world
+        .settings
+        .save(vec![
+            SettingsEdit::SetItems {
+                key: "source[alpha].ignore.files".to_owned(),
+                layer: Layer::Machine,
+                items: vec![json!("Thumbs.db")],
+            },
+            set("source[alpha].scan.min_file_age_seconds", json!(600)),
+            set(
+                "source[alpha].after_upload.on_success",
+                json!({ "action": "move", "path": done.to_string_lossy() }),
+            ),
+        ])
+        .unwrap();
+    assert!(outcome.saved, "{:?}", outcome.problems);
+    let loaded = load(world.settings.inputs());
+    let source = &loaded.config().unwrap().source[0];
+    assert_eq!(source.ignore.files, ["Thumbs.db"]);
+    assert_eq!(source.scan.min_file_age_seconds, Some(600));
+    assert_eq!(
+        source.after_upload.on_success.path.as_deref(),
+        Some(done.to_string_lossy().as_ref())
+    );
+
+    // A move target inside the Source is refused with the key path.
+    let inside = world.dir.path().join("src").join("done");
+    let refused = world
+        .settings
+        .save(vec![set(
+            "source[alpha].after_upload.on_failure",
+            json!({ "action": "move", "path": inside.to_string_lossy() }),
+        )])
+        .unwrap();
+    assert!(!refused.saved);
+    assert!(
+        refused
+            .problems
+            .iter()
+            .any(|p| p.key_path == "source[alpha].after_upload.on_failure.path"),
+        "{:?}",
+        refused.problems
+    );
+}
+
+#[test]
 fn an_invalid_batch_saves_nothing_and_reports_the_problems() {
     let world = World::new();
     let before = std::fs::read_to_string(world.machine()).unwrap();

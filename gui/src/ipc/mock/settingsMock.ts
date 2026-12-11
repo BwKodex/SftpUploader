@@ -49,13 +49,31 @@ function setting(key: string, kind: Kind, value: Value, extra: Partial<SettingVi
   };
 }
 
-function sourceFields(name: string, own: boolean, f: { directory: string; remote: string; policy: string; profile: string | null; rules: Value[] }): SettingView_Serialize[] {
+const TABLE: Kind = { type: "table" };
+
+function sourceFields(
+  name: string,
+  own: boolean,
+  f: { type?: string; directory: string | null; remote: string; policy: string; profile: string | null; rules: Value[]; bucket?: string },
+): SettingView_Serialize[] {
   const layer: Layer = own ? "user" : "machine";
   const k = (rel: string) => `source[${name}].${rel}`;
   return [
-    setting(k("type"), en("directory", "s3"), "directory", { layer: "default" }),
+    setting(k("type"), en("directory", "s3"), f.type ?? "directory", { layer: f.type ? layer : "default" }),
     setting(k("enabled"), BOOL, true, { layer: "default" }),
     setting(k("directory"), PATH, f.directory, { layer }),
+    setting(k("follow_symlinks"), BOOL, false, { layer: "default" }),
+    setting(k("endpoint"), STR, null),
+    setting(k("bucket"), STR, f.bucket ?? null, { layer: f.bucket ? layer : "default" }),
+    setting(k("prefix"), STR, null),
+    setting(k("region"), STR, null),
+    setting(k("force_path_style"), BOOL, false, { layer: "default" }),
+    setting(k("ignore.files"), { type: "stringList" }, [], { layer: "default" }),
+    setting(k("ignore.patterns"), { type: "patternList" }, [], { layer: "default" }),
+    setting(k("scan.min_file_age_seconds"), int(0, Number.MAX_SAFE_INTEGER), null),
+    setting(k("scan.modified_before"), { type: "timestamp" }, null),
+    setting(k("after_upload.on_success"), TABLE, { action: "none" }, { layer: "default" }),
+    setting(k("after_upload.on_failure"), TABLE, { action: "none" }, { layer: "default" }),
     setting(k("remote_path"), STR, f.remote, { layer }),
     setting(k("packaging_policy"), en("upload", "archive"), f.policy, { layer }),
     setting(k("profile"), STR, f.profile, { layer: f.profile ? layer : "default" }),
@@ -66,6 +84,16 @@ function sourceFields(name: string, own: boolean, f: { directory: string; remote
       items: f.rules.map((value) => ({ value, layer, editable: true })),
     }),
   ].map((s) => (own ? { ...s, editTarget: "user" as Layer } : s));
+}
+
+/** A machine Source of type `s3`. */
+export function s3Source(name: string): SettingsView_Serialize["sources"][number] {
+  return {
+    name,
+    own: false,
+    removable: true,
+    fields: sourceFields(name, false, { type: "s3", directory: null, bucket: "incoming", remote: name, policy: "upload", profile: null, rules: [] }),
+  };
 }
 
 export function settingsView(): SettingsView_Serialize {

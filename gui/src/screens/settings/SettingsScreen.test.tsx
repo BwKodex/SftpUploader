@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
 import type { SettingsEdit_Deserialize } from "../../ipc/bindings";
+import { s3Source } from "../../ipc/mock/settingsMock";
 import { renderApp } from "../../test/render";
 
 async function openSettings() {
@@ -103,6 +104,55 @@ describe("the Settings screen", () => {
     ]);
     expect(await screen.findByRole("group", { name: "Source beta" })).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Source scans" })).not.toBeInTheDocument();
+  });
+
+  it("adds an S3 Source by its bucket", async () => {
+    const { backend, user } = await openSettings();
+    const add = screen.getByRole("group", { name: "Add Source" });
+    await user.type(within(add).getByLabelText("New Source name"), "raw");
+    await user.selectOptions(within(add).getByLabelText("New Source type"), "s3");
+    expect(within(add).queryByLabelText("New Source folder")).not.toBeInTheDocument();
+    await user.type(within(add).getByLabelText("New Source bucket"), "incoming");
+    await user.click(within(add).getByRole("button", { name: "Add" }));
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(savedEdits(backend)).toEqual([{ op: "addSource", name: "raw", fields: { type: "s3", bucket: "incoming" } }]);
+  });
+
+  it("edits a directory Source's ignore lists, scan settings and Post-upload Move", async () => {
+    const { backend, user } = await openSettings();
+    const scans = screen.getByRole("group", { name: "Source scans" });
+
+    await user.type(within(scans).getByLabelText("Ignore files"), "Thumbs.db");
+    await user.type(within(scans).getByLabelText("Ignore patterns"), "\\.bak$\n\\.old$");
+    await user.type(within(scans).getByLabelText("Minimum file age (s)"), "600");
+    await user.selectOptions(within(scans).getByLabelText("After success"), "move");
+    await user.type(within(scans).getByLabelText("After success: target folder"), "/data/done");
+    expect(within(scans).queryByLabelText("After success: target bucket")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(savedEdits(backend)).toEqual([
+      { op: "set", key: "source[scans].scan.min_file_age_seconds", value: 600 },
+      { op: "set", key: "source[scans].after_upload.on_success", value: { action: "move", path: "/data/done" } },
+      { op: "setItems", layer: "machine", key: "source[scans].ignore.files", items: ["Thumbs.db"] },
+      { op: "setItems", layer: "machine", key: "source[scans].ignore.patterns", items: ["\\.bak$", "\\.old$"] },
+    ]);
+  });
+
+  it("shows an S3 Source's bucket settings instead of a local folder", async () => {
+    const { user } = await renderAppWith((backend) => {
+      backend.settings.view.sources.push(s3Source("raw"));
+    });
+    const raw = screen.getByRole("group", { name: "Source raw" });
+
+    for (const label of ["Endpoint", "Bucket", "Prefix", "Region", "Path-style addressing"]) {
+      expect(within(raw).getByLabelText(label)).toBeInTheDocument();
+    }
+    expect(within(raw).queryByLabelText("Local folder")).not.toBeInTheDocument();
+    await user.selectOptions(within(raw).getByLabelText("After failure"), "move");
+    expect(within(raw).getByLabelText("After failure: target bucket")).toBeInTheDocument();
+    expect(within(raw).getByLabelText("After failure: target prefix")).toBeInTheDocument();
+    expect(within(raw).queryByLabelText("After failure: target folder")).not.toBeInTheDocument();
   });
 
   it("edits rules per layer with a live match count", async () => {

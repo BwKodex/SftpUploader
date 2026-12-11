@@ -19,13 +19,29 @@ import { asAppError } from "../../run/RunContext";
 import { Tip } from "../../ui/Tip";
 import { DiagnosticsDialog } from "./DiagnosticsDialog";
 import type { Draft, NewSource } from "./draft";
-import { EMPTY, changeCount, toEdits } from "./draft";
+import { EMPTY, changeCount, toEdits, valueOf } from "./draft";
 import { SettingField, rel } from "./fields";
 import { ProfilesSection } from "./Profiles";
 import { SourceRules } from "./RulesEditor";
 import { SecretsSection } from "./Secrets";
 
-const SOURCE_FIELDS = ["directory", "remote_path", "packaging_policy", "profile", "enabled", "group_pattern", "run_pattern"];
+/** A Source card's fields, by Source type (`after_upload` targets follow it too). */
+const sourceFields = (type: string) => [
+  "type",
+  ...(type === "s3" ? ["endpoint", "bucket", "prefix", "region", "force_path_style"] : ["directory"]),
+  "remote_path",
+  "packaging_policy",
+  "profile",
+  "enabled",
+  "group_pattern",
+  "run_pattern",
+  "ignore.files",
+  "ignore.patterns",
+  "scan.min_file_age_seconds",
+  "scan.modified_before",
+  "after_upload.on_success",
+  "after_upload.on_failure",
+];
 const LOGGING = ["logging.level", "ui.log_level", "logging.format", "logging.console", "logging.retain_days", "logging.directory"];
 const HIDDEN = ["ui.theme"];
 
@@ -145,7 +161,7 @@ export function SettingsScreen(_props: ScreenProps) {
   };
 
   const byKey = (key: string) => view.settings.find((s) => s.key === key);
-  const field = (s: SettingView_Serialize | undefined, extra: { source?: string; choices?: string[] } = {}) =>
+  const field = (s: SettingView_Serialize | undefined, extra: { source?: string; choices?: string[]; sourceType?: string } = {}) =>
     s && <SettingField key={s.key} setting={s} draft={draft} onDraft={onDraft} {...extra} />;
   const profileNames = [...new Set([...profiles.map((p) => p.name), ...Object.keys(draft.profiles)])];
   const shown = new Set([...LOGGING, ...HIDDEN]);
@@ -163,6 +179,7 @@ export function SettingsScreen(_props: ScreenProps) {
     onDraft({ ...draft, added: [...draft.added, { name, fields }] });
     setAdding({ name: "", fields: {} });
   };
+  const addingS3 = adding.fields.type === "s3";
   const addField = (k: string) => (e: { target: { value: string } }) => setAdding({ ...adding, fields: { ...adding.fields, [k]: e.target.value } });
 
   return (
@@ -209,6 +226,8 @@ export function SettingsScreen(_props: ScreenProps) {
         {view.sources.map((source) => {
           const removed = draft.removed.includes(source.name);
           const f = (k: string) => source.fields.find((x) => rel(x.key) === k);
+          const typeField = f("type");
+          const type = typeField ? String(valueOf(typeField, draft) ?? "directory") : "directory";
           return (
             <div key={source.name} className="card" role="group" aria-label={`Source ${source.name}`}>
               <div className="row">
@@ -231,7 +250,7 @@ export function SettingsScreen(_props: ScreenProps) {
               {!removed && (
                 <>
                   <div className="fields">
-                    {SOURCE_FIELDS.map((k) => field(f(k), { source: source.name, choices: k === "profile" ? profileNames : undefined }))}
+                    {sourceFields(type).map((k) => field(f(k), { source: source.name, sourceType: type, choices: k === "profile" ? profileNames : undefined }))}
                   </div>
                   {f("rules") && (
                     <SourceRules
@@ -252,7 +271,7 @@ export function SettingsScreen(_props: ScreenProps) {
           <div key={s.name} className="card" role="group" aria-label={`New Source ${s.name}`}>
             <div className="row">
               <b>{s.name}</b> <span className="badge info">added on save</span>
-              <span className="mono small">{String(s.fields.directory ?? "")}</span>
+              <span className="mono small">{String(s.fields.directory ?? s.fields.bucket ?? "")}</span>
               <div className="grow" />
               <button onClick={() => onDraft({ ...draft, added: draft.added.filter((x) => x.name !== s.name) })}>Undo add</button>
             </div>
@@ -267,14 +286,29 @@ export function SettingsScreen(_props: ScreenProps) {
           </div>
           <div className="row">
             <input aria-label="New Source name" placeholder="name" value={adding.name} onChange={(e) => setAdding({ ...adding, name: e.target.value })} />
-            <input aria-label="New Source folder" className="mono" placeholder="local folder" value={String(adding.fields.directory ?? "")} onChange={addField("directory")} />
+            <select
+              aria-label="New Source type"
+              value={addingS3 ? "s3" : "directory"}
+              onChange={(e) => {
+                const { type: _t, directory: _d, bucket: _b, ...rest } = adding.fields;
+                setAdding({ ...adding, fields: e.target.value === "s3" ? { ...rest, type: "s3" } : rest });
+              }}
+            >
+              <option value="directory">local folder</option>
+              <option value="s3">S3 bucket</option>
+            </select>
+            {addingS3 ? (
+              <input aria-label="New Source bucket" className="mono" placeholder="bucket" value={String(adding.fields.bucket ?? "")} onChange={addField("bucket")} />
+            ) : (
+              <input aria-label="New Source folder" className="mono" placeholder="local folder" value={String(adding.fields.directory ?? "")} onChange={addField("directory")} />
+            )}
             <input aria-label="New Source remote path" className="mono" placeholder="remote path" value={String(adding.fields.remote_path ?? "")} onChange={addField("remote_path")} />
             <select aria-label="New Source policy" value={String(adding.fields.packaging_policy ?? "upload")} onChange={addField("packaging_policy")}>
               <option value="upload">upload as-is</option>
               <option value="archive">archive</option>
             </select>
             <Tip text="Upload as-is: each file goes up under its own name; only Archive rules pack files. Archive: every file no rule keeps or ignores is packed into zip Archives per group." />
-            <button disabled={!adding.name.trim() || !adding.fields.directory} onClick={addSource}>
+            <button disabled={!adding.name.trim() || !(addingS3 ? adding.fields.bucket : adding.fields.directory)} onClick={addSource}>
               Add
             </button>
           </div>
