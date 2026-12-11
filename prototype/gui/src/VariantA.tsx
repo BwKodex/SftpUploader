@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { useStore } from "./mock";
 import { useEffect } from "react";
-import { Badge, FileProgressTable, ThemeToggle, HelpPanel, HostKeyModal, HistoryPanel, PlanPanel, RestorePanel, RunButtons, RunLog, SettingsPanel, UploadingNowCard, fmtBytes } from "./panels";
+import { Badge, POLICY_HELP, Tip, FileProgressTable, ThemeToggle, HelpPanel, HostKeyModal, HistoryPanel, PlanPanel, RestorePanel, RunButtons, RunLog, SettingsPanel, UploadingNowCard, fmtBytes } from "./panels";
 
 const NAV = ["Upload", "History", "Restore", "Settings", "Help"] as const;
 export function VariantA() {
@@ -22,7 +22,7 @@ export function VariantA() {
             <div className="row"><button className={showPlan ? "on" : ""} onClick={() => setShowPlan(!showPlan)}>{showPlan ? "Hide plan" : "View plan"}</button><span className="muted">{run?.plan ? "Plan from the Dry Run that just finished" : "Latest Dry Run plan"}</span></div>
             {showPlan && <PlanPanel />}
             <h3>Log</h3><RunLog /></div>
-            <div className="card"><div className="row"><b>Sources</b><div className="grow" /><a className="muted" onClick={() => setPicked(null)}>all</a><a className="muted" onClick={() => setPicked([])}>none</a></div>{cfg.sources.map((s) => { const on = (picked ?? cfg.sources.map((x) => x.name)).includes(s.name); return <label key={s.name} className="row"><input type="checkbox" checked={on} onChange={() => { const cur = picked ?? cfg.sources.map((x) => x.name); setPicked(on ? cur.filter((n) => n !== s.name) : [...cur, s.name]); }} /><span>{s.name}</span><Badge>{s.policy}</Badge></label>; })}<div className="muted small">Applies to Upload now and Dry Run</div></div></div></>)}
+            <div className="card"><div className="row"><b>Sources</b><div className="grow" /><a className="muted" onClick={() => setPicked(null)}>all</a><a className="muted" onClick={() => setPicked([])}>none</a></div>{cfg.sources.map((s) => { const on = (picked ?? cfg.sources.map((x) => x.name)).includes(s.name); return <label key={s.name} className="row"><input type="checkbox" checked={on} onChange={() => { const cur = picked ?? cfg.sources.map((x) => x.name); setPicked(on ? cur.filter((n) => n !== s.name) : [...cur, s.name]); }} /><span>{s.name}</span><Badge>{s.policy === "upload" ? "upload as-is" : "archive"}</Badge><Tip text={POLICY_HELP[s.policy]} /></label>; })}<div className="muted small">Applies to Upload now and Dry Run</div></div></div></>)}
         {page === "History" && <HistoryPanel />}{page === "Restore" && <RestorePanel />}{page === "Settings" && <SettingsPanel />}{page === "Help" && <HelpPanel />}
       </main><HostKeyModal /></div>);
 }

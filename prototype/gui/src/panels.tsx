@@ -6,6 +6,11 @@ import type * as C from "./contract";
 export const fmtBytes = (n: number) => (n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " GiB" : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MiB" : (n / 1024).toFixed(0) + " KiB");
 export const fmtEta = (s: number | null) => (s == null ? "—" : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : `${Math.floor(s / 60)}m ${s % 60}s`);
 export const Bar = ({ v, max }: { v: number; max: number }) => <div className="bar"><div style={{ width: `${max ? Math.min(100, (v / max) * 100) : 0}%` }} /></div>;
+export const POLICY_HELP = {
+  upload: "Upload as-is (default): each file is uploaded individually under its own name, exactly as it is on disk. Only files matched by an Archive Rule are packed into zip Archives; Ignore Rules skip files.",
+  archive: "Archive: every file that no rule keeps or ignores is packed into zip Archives, one per group (and run), with the same relative paths inside. Keep Rules let chosen files (and their index companions) still go up as-is; Ignore Rules skip files. Archives are deterministic, so unchanged content is never re-uploaded.",
+};
+export const Tip = ({ text }: { text: string }) => <span className="tip" tabIndex={0}>ⓘ<span className="tipbox">{text}</span></span>;
 export const Badge = ({ kind, children }: { kind?: string; children: React.ReactNode }) => <span className={`badge ${kind ?? ""}`}>{children}</span>;
 const outcomeKind = (o: string) => (o === "ok" ? "good" : o === "someFailed" || o === "abandoned" ? "warn" : "bad");
 
@@ -128,7 +133,7 @@ export function SettingsPanel() {
       <table><tbody>{cfg.sources.map((s) => { const f = (k: "directory" | "remotePath") => `source.${s.name}.${k}`; return (<tr key={s.name}><td><b>{s.name}</b></td>
         <td><input className="mono" value={String(f("directory") in draft ? draft[f("directory")] : s.directory)} onChange={(e) => setDraft({ ...draft, [f("directory")]: e.target.value })} /></td>
         <td><input className="mono" value={String(f("remotePath") in draft ? draft[f("remotePath")] : s.remotePath)} onChange={(e) => setDraft({ ...draft, [f("remotePath")]: e.target.value })} /></td>
-        <td><Badge>{s.policy}</Badge></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
+        <td><Badge>{s.policy === "upload" ? "upload as-is" : "archive"}</Badge> <Tip text={POLICY_HELP[s.policy]} /></td><td>{s.origin === "user" ? <><Badge kind="warn">your source</Badge> <button onClick={() => mock.removeSource(s.name)}>Remove</button></> : s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
       <AddSource writable={cfg.machineConfigWritable} />
       <h3>Your settings</h3>
       <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable draft={draft} setDraft={setDraft} />)}</div>
@@ -146,7 +151,7 @@ function AddSource({ writable }: { writable: boolean }) {
   const [f, setF] = useState({ name: "", directory: "", remotePath: "", policy: "upload" as "upload" | "archive" }); const [err, setErr] = useState("");
   return (<div className="card"><div className="row"><b>Add Source</b><span className="muted">{writable ? "saved to Machine Config (shared by all users)" : "saved to your overrides — only you will see it"}</span></div>
     <div className="row"><input placeholder="name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /><input placeholder="local directory" value={f.directory} onChange={(e) => setF({ ...f, directory: e.target.value })} /><input placeholder="remote path" value={f.remotePath} onChange={(e) => setF({ ...f, remotePath: e.target.value })} />
-      <select value={f.policy} onChange={(e) => setF({ ...f, policy: e.target.value as "upload" | "archive" })}><option value="upload">upload as-is</option><option value="archive">archive</option></select>
+      <select value={f.policy} onChange={(e) => setF({ ...f, policy: e.target.value as "upload" | "archive" })}><option value="upload" title={POLICY_HELP.upload}>upload as-is</option><option value="archive" title={POLICY_HELP.archive}>archive</option></select><Tip text={POLICY_HELP[f.policy]} />
       <button className="primary" disabled={!f.name || !f.directory || !f.remotePath} onClick={() => { if (mock.addSource(f)) { setF({ ...f, name: "", directory: "", remotePath: "" }); setErr(""); } else setErr("A Source with that name already exists"); }}>Add</button></div>{err && <div className="bad">{err}</div>}</div>);
 }
 function Setting({ s, editable, draft, setDraft }: { s: C.SettingView; editable?: boolean; draft?: Record<string, unknown>; setDraft?: (d: Record<string, unknown>) => void }) {
