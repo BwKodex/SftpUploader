@@ -146,6 +146,19 @@ function RulesEditor({ s, draft, setDraft, writable }: { s: C.SourceView; draft:
       <label>Run pattern</label><span><input className="mono wide" value={val("runPattern")} placeholder="^(?<run>…)/" onChange={(e) => set("runPattern", e.target.value)} /> <PatternCell pattern={val("runPattern")} /></span></div></div>);
 }
 
+/** Read-only rules summary (Upload page). */
+export function RulesView({ s, onEdit }: { s: C.SourceView; onEdit?: () => void }) {
+  const order = ["ignore", "keep", "archive"] as const;
+  return (<div className="rulesview">
+    <div className="muted small">Order of effect: Ignore → Keep → Archive → policy ({s.policy === "upload" ? "upload as-is" : "archive"}){s.profile ? ` · profile ${s.profile}` : ""}</div>
+    {s.rules.length === 0 && <div className="muted small">No rules: {s.policy === "upload" ? "every file is uploaded as-is." : "every file is packed into Archives."}</div>}
+    {order.flatMap((k) => s.rules.filter((r) => r.kind === k).map((r) => (
+      <div key={r.id} className="small"><Badge kind={k === "ignore" ? "bad" : k === "keep" ? "good" : "warn"}>{k}</Badge> <span className="mono">{r.pattern}</span>{r.name && <span className="muted"> → {r.name}</span>}{r.companion && <span className="muted"> + companion {r.companion}</span>}{r.origin === "user" && <> <Badge kind="warn">yours</Badge></>}</div>)))}
+    {s.groupPattern && <div className="small"><Badge>group</Badge> <span className="mono">{s.groupPattern}</span></div>}
+    {s.runPattern && <div className="small"><Badge>run</Badge> <span className="mono">{s.runPattern}</span></div>}
+    {onEdit && <a className="small" onClick={onEdit}>Edit rules in Settings →</a>}</div>);
+}
+
 export function SettingsPanel() {
   const cfg = useStore((s) => s.config); const secrets = useStore((s) => s.secrets); const problems = useStore((s) => s.problems);
   const [secretEdit, setSecretEdit] = useState<string | null>(null);
