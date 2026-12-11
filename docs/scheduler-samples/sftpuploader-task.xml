@@ -1,0 +1,48 @@
+<!--
+  SftpUploader: Windows Task Scheduler sample. See docs/scheduling.md.
+  Save the output, then import it as the task "SftpUploader" (elevated prompt):
+    sftpuploader print-scheduler-sample task-scheduler > sftpuploader-task.xml
+    schtasks /Create /TN SftpUploader /XML sftpuploader-task.xml /RU <account> /RP *
+  Check the Command path first. Starts a Headless Run every day at 02:00
+  against the default Data Directory (%ProgramData%\SftpUploader); to use
+  another one, append the data-dir option and its path to Arguments.
+  Exit 4 means another Run held the run lock and this start was skipped.
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>SftpUploader headless upload Run</Description>
+    <URI>\SftpUploader</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T02:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <RandomDelay>PT10M</RandomDelay>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>Password</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Program Files\SftpUploader\sftpuploader.exe</Command>
+      <Arguments>--headless</Arguments>
+    </Exec>
+  </Actions>
+</Task>
