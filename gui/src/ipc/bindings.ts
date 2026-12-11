@@ -56,6 +56,38 @@ export const commands = {
 	 * this fixed address: the window cannot open arbitrary URLs.
 	 */
 	openReleasesPage: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_releases_page", undefined, options),
+	/**
+	 * Every setting with its layer, lock and machine value; the Sources; the
+	 * problems of the saved configuration.
+	 */
+	settingsView: (options?: InvokeOptions) => __TAURI_INVOKE<SettingsView_Serialize>("settings_view", undefined, options),
+	/** The problems the batch would leave, without saving. */
+	validateSettings: (edits: SettingsEdit_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<Problem_Serialize[]>("validate_settings", { edits }, options),
+	/** The one Save: validates the whole batch, writes it only without errors. */
+	saveSettings: (edits: SettingsEdit_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<SaveOutcome_Serialize>("save_settings", { edits }, options),
+	/** The rule editor's live pattern check: counts only, never file names. */
+	testPattern: (source: string | null, key: string | null, pattern: string, options?: InvokeOptions) => __TAURI_INVOKE<PatternCheck_Serialize>("test_pattern", { source, key, pattern }, options),
+	listProfiles: (options?: InvokeOptions) => __TAURI_INVOKE<ProfileView_Serialize[]>("list_profiles", undefined, options),
+	/** Copies a profile into the user's own folder under a new name. */
+	duplicateProfile: (name: string, newName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("duplicate_profile", { name, newName }, options),
+	/**
+	 * Imports a profile file into the user's own folder (validated first);
+	 * returns its name.
+	 */
+	importProfile: (path: string, replace: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("import_profile", { path, replace }, options),
+	exportProfile: (name: string, folder: ProfileFolder, path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("export_profile", { name, folder, path }, options),
+	deleteProfile: (name: string, folder: ProfileFolder, options?: InvokeOptions) => __TAURI_INVOKE<null>("delete_profile", { name, folder }, options),
+	/** Secret names and states; values never leave the backend. */
+	listSecrets: (options?: InvokeOptions) => __TAURI_INVOKE<SecretView[]>("list_secrets", undefined, options),
+	/** Stores a Secret (write-only). */
+	setSecret: (name: string, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_secret", { name, value }, options),
+	clearSecret: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("clear_secret", { name }, options),
+	/** Opens the log folder in the file manager. */
+	openLogFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_log_folder", undefined, options),
+	/** Collects the Diagnostics Bundle and shows what it holds. */
+	diagnosticsPreview: (options?: InvokeOptions) => __TAURI_INVOKE<DiagnosticsPreview>("diagnostics_preview", undefined, options),
+	/** Saves the previewed Diagnostics Bundle to `path`. */
+	exportDiagnostics: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("export_diagnostics", { path }, options),
 	/** The front end has rendered. Ends the launch smoke test. */
 	appReady: (options?: InvokeOptions) => __TAURI_INVOKE<void>("app_ready", undefined, options),
 };
@@ -194,6 +226,25 @@ export type DefaultRouted = {
 	shapes: ShapeTally[],
 };
 
+export type DiagnosticsOmittedView = {
+	id: string,
+	title: string,
+	reason: string,
+};
+
+export type DiagnosticsPartView = {
+	id: string,
+	title: string,
+	/**  The part as it will be written (pretty JSON). */
+	content: string,
+};
+
+/**  What the Diagnostics Bundle will hold, shown before it is saved. */
+export type DiagnosticsPreview = {
+	parts: DiagnosticsPartView[],
+	omitted: DiagnosticsOmittedView[],
+};
+
 export type Duration = {
 	secs: number,
 	nanos: number,
@@ -226,8 +277,68 @@ export type FileCount = {
 /**  The status of one file in a Run (GLOSSARY "File Outcome"). */
 export type FileOutcome = "pending" | "hashing" | "uploading" | "verifying" | "succeeded" | "failed" | "skipped" | "ignored";
 
+/**  The payload of [`INTERNAL_ERROR_EVENT`]: a masked one-line message. */
+export type InternalError = {
+	message: string,
+};
+
+/**  A configuration layer, low to high. */
+export type Layer = "default" | "machine" | "user" | "env" | "flag";
+
+/**  One item of a list whose machine and user entries concatenate. */
+export type ListItemView = {
+	value: Value,
+	layer: Layer,
+	editable: boolean,
+};
+
+export type MaskPatternDraft = {
+	pattern: string,
+	token: string,
+};
+
 /**  `source.packaging_policy`. */
 export type PackagingPolicy = "upload" | "archive";
+
+/**
+ *  The rule editor's pattern check: dialect errors and counts over the
+ *  Source's files. Never file names.
+ */
+export type PatternCheck = PatternCheck_Serialize | PatternCheck_Deserialize;
+
+/**
+ *  The rule editor's pattern check: dialect errors and counts over the
+ *  Source's files. Never file names.
+ */
+export type PatternCheck_Deserialize = {
+	ok: boolean,
+	error?: string | null,
+	suggestion?: string | null,
+	/**  Files looked at (0 when the Source has no local folder). */
+	files: number,
+	matched: number,
+	/**  Distinct group/run values among the matches. */
+	captures?: number | null,
+	/**  The folder had more files than are looked at. */
+	truncated: boolean,
+};
+
+/**
+ *  The rule editor's pattern check: dialect errors and counts over the
+ *  Source's files. Never file names.
+ */
+export type PatternCheck_Serialize = {
+	ok: boolean,
+	error: string | null,
+	suggestion: string | null,
+	/**  Files looked at (0 when the Source has no local folder). */
+	files: number,
+	matched: number,
+	/**  Distinct group/run values among the matches. */
+	captures: number | null,
+	/**  The folder had more files than are looked at. */
+	truncated: boolean,
+};
 
 /**  Coarse steps of a Run, reported in events and progress snapshots. */
 export type Phase = "starting" | "connecting" | "scanning" | "planning" | "uploading" | "verifying" | "manifest" | "finished";
@@ -354,6 +465,73 @@ export type Problem_Serialize = {
 	 *  flag. None for problems of the merged result.
 	 */
 	location: string | null,
+};
+
+/**  A packaging profile as the editor sends and shows it. */
+export type ProfileDraft = ProfileDraft_Serialize | ProfileDraft_Deserialize;
+
+/**  A packaging profile as the editor sends and shows it. */
+export type ProfileDraft_Deserialize = {
+	name: string,
+	groupPattern?: string | null,
+	runPattern?: string | null,
+	compressPatterns: string[],
+	largeFileWarnMib?: number | null,
+	rules: Rule_Deserialize[],
+	maskPatterns: MaskPatternDraft[],
+};
+
+/**  A packaging profile as the editor sends and shows it. */
+export type ProfileDraft_Serialize = {
+	name: string,
+	groupPattern: string | null,
+	runPattern: string | null,
+	compressPatterns: string[],
+	largeFileWarnMib: number | null,
+	rules: Rule_Serialize[],
+	maskPatterns: MaskPatternDraft[],
+};
+
+/**  Which profile folder. */
+export type ProfileFolder = 
+/**  Beside the Machine Config, shared by every account. */
+"machine" | 
+/**  The account's own. */
+"user";
+
+/**  One profile file. */
+export type ProfileView = ProfileView_Serialize | ProfileView_Deserialize;
+
+/**  One profile file. */
+export type ProfileView_Deserialize = {
+	name: string,
+	folder: ProfileFolder,
+	path: string,
+	version?: number | null,
+	sha256?: string | null,
+	/**  The Sources naming it (when this file is the one they resolve to). */
+	usedBy: string[],
+	/**  The account can save it in place. */
+	editable: boolean,
+	/**  Why the file cannot be read, if it cannot. */
+	error?: string | null,
+	profile?: ProfileDraft_Deserialize | null,
+};
+
+/**  One profile file. */
+export type ProfileView_Serialize = {
+	name: string,
+	folder: ProfileFolder,
+	path: string,
+	version: number | null,
+	sha256: string | null,
+	/**  The Sources naming it (when this file is the one they resolve to). */
+	usedBy: string[],
+	/**  The account can save it in place. */
+	editable: boolean,
+	/**  Why the file cannot be read, if it cannot. */
+	error: string | null,
+	profile: ProfileDraft_Serialize | null,
 };
 
 /**
@@ -759,6 +937,191 @@ export type RunSummary_Serialize = {
 	totals: Totals,
 };
 
+/**  The result of a save, or of a validation without saving. */
+export type SaveOutcome = SaveOutcome_Serialize | SaveOutcome_Deserialize;
+
+/**  The result of a save, or of a validation without saving. */
+export type SaveOutcome_Deserialize = {
+	/**  False when there are errors: nothing was written. */
+	saved: boolean,
+	/**  Errors first, then warnings. */
+	problems: Problem_Deserialize[],
+	/**  The configuration files written. */
+	writtenTo: Layer[],
+	/**  The profiles written, with their new versions. */
+	profilesSaved: string[],
+};
+
+/**  The result of a save, or of a validation without saving. */
+export type SaveOutcome_Serialize = {
+	/**  False when there are errors: nothing was written. */
+	saved: boolean,
+	/**  Errors first, then warnings. */
+	problems: Problem_Serialize[],
+	/**  The configuration files written. */
+	writtenTo: Layer[],
+	/**  The profiles written, with their new versions. */
+	profilesSaved: string[],
+};
+
+export type SecretStateView = "set" | "unset" | "unreadable";
+
+/**  One Secret: name and state, never the value. */
+export type SecretView = {
+	name: string,
+	state: SecretStateView,
+	/**  Supplied by the environment, which wins over the store. */
+	viaEnv: boolean,
+};
+
+/**  The value type of a setting, for the editor control. */
+export type SettingKind = SettingKind_Serialize | SettingKind_Deserialize;
+
+/**  The value type of a setting, for the editor control. */
+export type SettingKind_Deserialize = { type: "string" } | { type: "path" } | { type: "bool" } | { type: "int"; min: number | null; max: number | null } | { type: "enum"; values: string[] } | { type: "stringList" } | { type: "pattern"; capture?: string | null } | { type: "patternList" } | { type: "timestamp" } | 
+/**  A table or a list of tables (after-upload actions, rules). */
+{ type: "table" };
+
+/**  The value type of a setting, for the editor control. */
+export type SettingKind_Serialize = { type: "string" } | { type: "path" } | { type: "bool" } | { type: "int"; min: number | null; max: number | null } | { type: "enum"; values: string[] } | { type: "stringList" } | { type: "pattern"; capture: string | null } | { type: "patternList" } | { type: "timestamp" } | 
+/**  A table or a list of tables (after-upload actions, rules). */
+{ type: "table" };
+
+/**  One setting as the Settings screen shows it. */
+export type SettingView = SettingView_Serialize | SettingView_Deserialize;
+
+/**  One setting as the Settings screen shows it. */
+export type SettingView_Deserialize = {
+	/**  Key path: `sftp.port`, `source[alpha].directory`. */
+	key: string,
+	kind: SettingKind_Deserialize,
+	/**
+	 *  The effective value (the default when no layer sets it; null when
+	 *  there is none).
+	 */
+	value: Value,
+	/**  The layer that supplied it. */
+	layer: Layer,
+	/**  Supplied by the environment or a flag: not editable here. */
+	locked: boolean,
+	/**  The environment variable or flag that locks it. */
+	lockedBy?: string | null,
+	/**  The Machine Config's value (shown next to the user's override). */
+	machineValue?: Value | null,
+	/**  The User Overrides shadow the machine value: revertible. */
+	overridden: boolean,
+	/**  Where an edit is saved (None when locked). */
+	editTarget?: Layer | null,
+	/**  For lists that concatenate across layers: the items, machine first. */
+	items?: ListItemView[] | null,
+};
+
+/**  One setting as the Settings screen shows it. */
+export type SettingView_Serialize = {
+	/**  Key path: `sftp.port`, `source[alpha].directory`. */
+	key: string,
+	kind: SettingKind_Serialize,
+	/**
+	 *  The effective value (the default when no layer sets it; null when
+	 *  there is none).
+	 */
+	value: Value,
+	/**  The layer that supplied it. */
+	layer: Layer,
+	/**  Supplied by the environment or a flag: not editable here. */
+	locked: boolean,
+	/**  The environment variable or flag that locks it. */
+	lockedBy: string | null,
+	/**  The Machine Config's value (shown next to the user's override). */
+	machineValue: Value | null,
+	/**  The User Overrides shadow the machine value: revertible. */
+	overridden: boolean,
+	/**  Where an edit is saved (None when locked). */
+	editTarget: Layer | null,
+	/**  For lists that concatenate across layers: the items, machine first. */
+	items: ListItemView[] | null,
+};
+
+/**  One change of the Settings screen's batch. */
+export type SettingsEdit = SettingsEdit_Serialize | SettingsEdit_Deserialize;
+
+/**  One change of the Settings screen's batch. */
+export type SettingsEdit_Deserialize = 
+/**
+ *  Sets a setting where the editor puts it; `null` removes it from that
+ *  file (the layer below or the default applies).
+ */
+{ op: "set"; key: string; value: Value } | 
+/**  Sets a per-user choice in the User Overrides (theme, host key). */
+{ op: "setForUser"; key: string; value: Value } | 
+/**  Drops the user's override of a setting. */
+{ op: "revert"; key: string } | 
+/**
+ *  Replaces one layer's items of a concatenated list (rules, ignore
+ *  patterns).
+ */
+{ op: "setItems"; key: string; layer: Layer; items: Value[] } | 
+/**  Adds a Source with these fields (`directory`, `remote_path`, ...). */
+{ op: "addSource"; name: string; fields: Value } | { op: "removeSource"; name: string } | 
+/**  Saves a profile (version bumped) in the given folder. */
+{ op: "saveProfile"; profile: ProfileDraft_Deserialize; folder: ProfileFolder };
+
+/**  One change of the Settings screen's batch. */
+export type SettingsEdit_Serialize = 
+/**
+ *  Sets a setting where the editor puts it; `null` removes it from that
+ *  file (the layer below or the default applies).
+ */
+{ op: "set"; key: string; value: Value } | 
+/**  Sets a per-user choice in the User Overrides (theme, host key). */
+{ op: "setForUser"; key: string; value: Value } | 
+/**  Drops the user's override of a setting. */
+{ op: "revert"; key: string } | 
+/**
+ *  Replaces one layer's items of a concatenated list (rules, ignore
+ *  patterns).
+ */
+{ op: "setItems"; key: string; layer: Layer; items: Value[] } | 
+/**  Adds a Source with these fields (`directory`, `remote_path`, ...). */
+{ op: "addSource"; name: string; fields: Value } | { op: "removeSource"; name: string } | 
+/**  Saves a profile (version bumped) in the given folder. */
+{ op: "saveProfile"; profile: ProfileDraft_Serialize; folder: ProfileFolder };
+
+/**  Everything the Settings screen shows. */
+export type SettingsView = SettingsView_Serialize | SettingsView_Deserialize;
+
+/**  Everything the Settings screen shows. */
+export type SettingsView_Deserialize = {
+	machineConfigPath?: string | null,
+	machineConfigWritable: boolean,
+	userOverridesPath?: string | null,
+	/**  Every global setting, in settings-table order. */
+	settings: SettingView_Deserialize[],
+	sources: SourceSettings_Deserialize[],
+	/**  Problems of the saved configuration, errors first. */
+	problems: Problem_Deserialize[],
+	/**  The log folder (None when the home folder is unknown). */
+	logDir?: string | null,
+	/**  A file that cannot be edited (unreadable or not valid TOML). */
+	openError?: string | null,
+};
+
+/**  Everything the Settings screen shows. */
+export type SettingsView_Serialize = {
+	machineConfigPath: string | null,
+	machineConfigWritable: boolean,
+	userOverridesPath: string | null,
+	/**  Every global setting, in settings-table order. */
+	settings: SettingView_Serialize[],
+	sources: SourceSettings_Serialize[],
+	/**  Problems of the saved configuration, errors first. */
+	problems: Problem_Serialize[],
+	/**  The log folder (None when the home folder is unknown). */
+	logDir: string | null,
+	/**  A file that cannot be edited (unreadable or not valid TOML). */
+	openError: string | null,
+};
+
 /**  How bad a [`Problem`] is. Errors stop a Run (exit 2); warnings do not. */
 export type Severity = "error" | "warning";
 
@@ -766,6 +1129,29 @@ export type ShapeTally = {
 	shape: string,
 	files: number,
 	bytes: number,
+};
+
+/**  One Source with its settings. */
+export type SourceSettings = SourceSettings_Serialize | SourceSettings_Deserialize;
+
+/**  One Source with its settings. */
+export type SourceSettings_Deserialize = {
+	name: string,
+	/**  A Source of the user's own (only in the User Overrides). */
+	own: boolean,
+	removable: boolean,
+	/**  Every Source setting but the name, as `source[<name>].<key>`. */
+	fields: SettingView_Deserialize[],
+};
+
+/**  One Source with its settings. */
+export type SourceSettings_Serialize = {
+	name: string,
+	/**  A Source of the user's own (only in the User Overrides). */
+	own: boolean,
+	removable: boolean,
+	/**  Every Source setting but the name, as `source[<name>].<key>`. */
+	fields: SettingView_Serialize[],
 };
 
 /**  One Source's part of the summary. */
@@ -922,6 +1308,8 @@ export type UploadView_Serialize = {
 	/**  False when the Data Directory does not exist yet. */
 	dataDirReady: boolean,
 };
+
+export type Value = null | boolean | number | string | Value[] | { [key in string]: Value };
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

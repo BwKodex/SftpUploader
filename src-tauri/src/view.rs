@@ -2,14 +2,12 @@
 //! the theme setting (`ui.theme`) and accepted host keys
 //! (`sftp.host_key_fingerprint`), both saved as User Overrides.
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 use sftpuploader_core::config::{
     Config, ConfigInputs, PackagingPolicy, Problem, Rule, SourceConfig, SourceType, Theme, load,
 };
 
-use crate::hub::{AppError, AppErrorCode};
+use crate::hub::AppError;
 
 /// What the shell and Help need: version, theme and where releases are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -104,27 +102,16 @@ pub fn upload_view(inputs: &ConfigInputs) -> UploadView {
     }
 }
 
-/// Saves `ui.theme` in the User Overrides file, keeping its other settings.
+/// Saves `ui.theme` in the User Overrides (a per-user choice).
 pub fn set_theme(inputs: &ConfigInputs, theme: Theme) -> Result<(), AppError> {
-    let Some(path) = inputs.user_overrides.as_deref() else {
-        return Err(AppError::new(
-            AppErrorCode::Io,
-            "no per-account folder for User Overrides",
-        ));
-    };
-    write_override(path, "ui", "theme", theme_name(theme))
+    crate::settings::save_for_user(inputs, "ui.theme", theme_name(theme).into())
 }
 
 /// Saves an accepted host key as `sftp.host_key_fingerprint` in the User
-/// Overrides file: the account's own pin (Settings can move it).
+/// Overrides: the account's own pin (Settings can move it to the Machine
+/// Config).
 pub fn save_host_key(inputs: &ConfigInputs, fingerprint: &str) -> Result<(), AppError> {
-    let Some(path) = inputs.user_overrides.as_deref() else {
-        return Err(AppError::new(
-            AppErrorCode::Io,
-            "no per-account folder for User Overrides: set sftp.host_key_fingerprint instead",
-        ));
-    };
-    write_override(path, "sftp", "host_key_fingerprint", fingerprint)
+    crate::settings::save_for_user(inputs, "sftp.host_key_fingerprint", fingerprint.into())
 }
 
 fn theme_name(theme: Theme) -> &'static str {
@@ -133,38 +120,4 @@ fn theme_name(theme: Theme) -> &'static str {
         Theme::Light => "light",
         Theme::System => "system",
     }
-}
-
-fn io_error(e: impl std::fmt::Display) -> AppError {
-    AppError::new(AppErrorCode::Io, e.to_string())
-}
-
-fn write_override(path: &Path, section: &str, key: &str, value: &str) -> Result<(), AppError> {
-    let mut doc: toml::Table = match std::fs::read_to_string(path) {
-        Ok(text) => text.parse().map_err(|e| {
-            AppError::new(
-                AppErrorCode::ConfigError,
-                format!("{}: {e}", path.display()),
-            )
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(e) => return Err(io_error(e)),
-    };
-    let table = doc
-        .entry(section)
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    let Some(table) = table.as_table_mut() else {
-        return Err(AppError::new(
-            AppErrorCode::ConfigError,
-            format!("{}: `{section}` is not a table", path.display()),
-        ));
-    };
-    table.insert(key.to_owned(), toml::Value::String(value.to_owned()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io_error)?;
-    }
-    let text = toml::to_string(&doc).map_err(io_error)?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(io_error)?;
-    std::fs::rename(&tmp, path).map_err(io_error)
 }

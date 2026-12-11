@@ -395,6 +395,8 @@ impl RunHub {
     }
 
     fn push_event(&self, run_id: RunId, event: RunEvent) {
+        // The Run's log lines (file and window levels per the settings).
+        sftpuploader_engine::logging::log_run_event(&event);
         if let RunEvent::PlanSummary { summary } = &event {
             *self.latest_plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary.clone());
         }

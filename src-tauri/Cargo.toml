@@ -20,6 +20,7 @@ tauri-build = { version = "2.7", features = [] }
 sftpuploader-core = { workspace = true, features = ["specta"] }
 sftpuploader-engine = { workspace = true, features = ["specta"] }
 serde.workspace = true
+serde_json.workspace = true
 time.workspace = true
 toml.workspace = true
 tokio.workspace = true
@@ -32,11 +33,10 @@ tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 # tauri-specta and specta are release candidates: pinned exactly.
 tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
-specta = { workspace = true, features = ["uuid1"] }
+specta = { workspace = true, features = ["uuid1", "serde_json1"] }
 specta-typescript = "=0.0.16"
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
