@@ -143,7 +143,7 @@ export function SettingsPanel() {
 }
 function Setting({ s, editable, draft, setDraft }: { s: C.SettingView; editable?: boolean; draft?: Record<string, unknown>; setDraft?: (d: Record<string, unknown>) => void }) {
   return (<><label className="mono">{s.key}</label>
-    <span>{editable && !s.locked && draft && setDraft ? <input value={String(s.key in draft ? draft[s.key] : s.value)} onChange={(e) => setDraft({ ...draft, [s.key]: e.target.value })} /> : <input value={String(s.value)} disabled />}</span>
+    <span>{editable && !s.locked && draft && setDraft && s.key === "sftp.auth" ? <select value={String(s.key in draft ? draft[s.key] : s.value)} onChange={(e) => setDraft({ ...draft, [s.key]: e.target.value })}><option value="password">password (secret in Secret Store)</option><option value="key">private key (passphrase in Secret Store)</option></select> : editable && !s.locked && draft && setDraft ? <input value={String(s.key in draft ? draft[s.key] : s.value)} onChange={(e) => setDraft({ ...draft, [s.key]: e.target.value })} /> : <input value={String(s.value)} disabled />}</span>
     <span className="muted">{s.locked ? `🔒 ${s.lockedReason}` : s.layer === "user" && s.machineValue !== undefined ? <><Badge kind="warn">your override</Badge> machine: {String(s.machineValue)} <a onClick={() => mock.revert(s.key)}>revert</a></> : s.layer}</span></>);
 }
 
