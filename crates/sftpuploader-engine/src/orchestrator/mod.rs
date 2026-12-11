@@ -288,7 +288,7 @@ impl Run {
         let Some(state) = self.ctx.state.clone() else {
             return;
         };
-        let cutoff = self.ctx.started_at - state.history_retention();
+        let cutoff = self.ctx.started_at - days(self.config.state.run_files_retention_days);
         if let Err(e) = state.prune_history(cutoff).await {
             self.warn(None, format!("cannot prune the Run History: {e}"));
         }
@@ -621,6 +621,12 @@ impl Run {
         let (plans, known) = self
             .plan(name, &remote_dir, source, &loose, &wanted)
             .await?;
+        let present: HashSet<String> = files
+            .iter()
+            .map(|f| f.relative_path.clone())
+            .chain(packaging.archives.iter().map(|a| a.path.clone()))
+            .collect();
+        self.record_listing(name, &remote_dir, &present);
         let mut nodes = Vec::new();
         let deferred = self.defer(name, &files, &packaging, &held, &known, &mut nodes, &wanted);
         let plans = self
@@ -648,11 +654,6 @@ impl Run {
             .collect();
         items.sort_by(|a, b| compare_paths(a.path(), b.path()));
         if let (Some(set), Some(retry)) = (&retried, &self.retry) {
-            let present: HashSet<&str> = files
-                .iter()
-                .map(|f| f.relative_path.as_str())
-                .chain(packaging.archives.iter().map(|a| a.path.as_str()))
-                .collect();
             let mut gone: Vec<&String> = set
                 .iter()
                 .filter(|p| !present.contains(p.as_str()))
@@ -724,6 +725,24 @@ impl Run {
         Ok(())
     }
 
+    /// Starts (or ends) the Missing time of this Source's stored entries and
+    /// forgets those Missing for longer than `state.missing_retention_days`.
+    fn record_listing(&self, name: &str, remote_dir: &str, present: &HashSet<String>) {
+        let Some(state) = &self.ctx.state else {
+            return;
+        };
+        let key = self.file_key(name, remote_dir, "");
+        let at = self.ctx.started_at;
+        state.record_listing(
+            &key.destination,
+            &key.remote_path,
+            &key.source,
+            present.clone(),
+            at,
+            at - days(self.config.state.missing_retention_days),
+        );
+    }
+
     fn file_key(&self, source: &str, remote_dir: &str, relative_path: &str) -> FileKey {
         FileKey {
             destination: self.destination(),
@@ -788,4 +807,9 @@ impl Run {
             },
         );
     }
+}
+
+/// `n` days, for the retention settings.
+fn days(n: u32) -> Duration {
+    Duration::from_secs(u64::from(n) * 24 * 60 * 60)
 }

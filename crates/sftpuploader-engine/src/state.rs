@@ -10,7 +10,7 @@
 //! Losing the database costs a re-upload, never correctness: a write that
 //! fails is reported by the next flush and otherwise forgotten.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,10 +37,6 @@ pub const BATCH_WAIT: Duration = Duration::from_millis(250);
 /// Writes queued for the writer thread at most. When SQLite falls behind (a
 /// very fast Destination), queuing waits instead of growing the heap.
 const QUEUE_OPS: usize = 4_096;
-/// Run History older than this is pruned at the start of a Run (the .NET
-/// value, `state.run_files_retention_days`).
-pub const DEFAULT_HISTORY_RETENTION: Duration = Duration::from_secs(180 * 24 * 60 * 60);
-
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Forward-only migrations; entry `i` takes the schema from version `i` to
@@ -101,6 +97,10 @@ const MIGRATIONS: &[&str] = &[
         partial_path  TEXT,
         PRIMARY KEY (run_id, source, relative_path)
     ) WITHOUT ROWID;
+    "#,
+    // 3: when a stored file was first found Missing from its Source.
+    r#"
+    ALTER TABLE files ADD COLUMN missing_since_ns INTEGER;
     "#,
 ];
 
@@ -285,7 +285,6 @@ pub struct StateStore {
 
 struct Inner {
     path: PathBuf,
-    history_retention: Duration,
     tx: Mutex<Option<mpsc::SyncSender<Op>>>,
     counters: Arc<Counters>,
     writer: Mutex<Option<JoinHandle<()>>>,
@@ -341,24 +340,11 @@ impl StateStore {
         Ok(Self {
             inner: Arc::new(Inner {
                 path: path.to_owned(),
-                history_retention: DEFAULT_HISTORY_RETENTION,
                 tx: Mutex::new(Some(tx)),
                 counters,
                 writer: Mutex::new(Some(writer)),
             }),
         })
-    }
-
-    /// Sets how long Run History is kept (call before cloning the store).
-    pub fn with_history_retention(mut self, retention: Duration) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.history_retention = retention;
-        }
-        self
-    }
-
-    pub fn history_retention(&self) -> Duration {
-        self.inner.history_retention
     }
 
     /// The database file.
@@ -399,6 +385,30 @@ impl StateStore {
     /// Records that `key` now holds `state` on the server.
     pub fn record_file(&self, key: &FileKey, state: &FileState) {
         self.send(Op::Row(Row::File(key.clone(), state.clone())));
+    }
+
+    /// Records what one Source holds now (`present`: relative paths of its
+    /// files and Archives). Every other stored entry of it is Missing from
+    /// `at` on (unless it already was), an entry present again is no longer
+    /// Missing, and entries Missing since before `forget_before` are
+    /// forgotten (so they upload again if they come back).
+    pub fn record_listing(
+        &self,
+        destination: &str,
+        remote_path: &str,
+        source: &str,
+        present: HashSet<String>,
+        at: OffsetDateTime,
+        forget_before: OffsetDateTime,
+    ) {
+        self.send(Op::Row(Row::Listing {
+            destination: destination.to_owned(),
+            remote_path: remote_path.to_owned(),
+            source: source.to_owned(),
+            present,
+            at_ns: nanos(at).unwrap_or(0),
+            forget_before_ns: nanos(forget_before).unwrap_or(i64::MIN),
+        }));
     }
 
     /// Records one file's outcome in a Run.
@@ -482,7 +492,8 @@ impl StateStore {
     }
 
     /// Deletes finished Runs (and their file outcomes) that finished before
-    /// `before`. Per-file state is never pruned. Returns the Runs deleted.
+    /// `before`. Per-file state is pruned by
+    /// [`record_listing`](Self::record_listing) only. Returns the Runs deleted.
     pub async fn prune_history(&self, before: OffsetDateTime) -> Result<u64, StateError> {
         let (reply, done) = oneshot::channel();
         self.send(Op::Prune {
@@ -782,6 +793,14 @@ enum Row {
     Heartbeat(RunId, OffsetDateTime),
     InFlight(RunId, InFlight),
     ClearInFlight(RunId, String, String),
+    Listing {
+        destination: String,
+        remote_path: String,
+        source: String,
+        present: HashSet<String>,
+        at_ns: i64,
+        forget_before_ns: i64,
+    },
 }
 
 struct Writer {
@@ -1006,6 +1025,46 @@ fn write_batch(db: &mut Connection, rows: Vec<Row>) -> Result<(), StateError> {
                      AND relative_path = ?3",
                 )?
                 .execute(params![run_id.to_string(), source, relative_path])?;
+            }
+            Row::Listing {
+                destination,
+                remote_path,
+                source,
+                present,
+                at_ns,
+                forget_before_ns,
+            } => {
+                let stored: Vec<(String, bool)> = tx
+                    .prepare_cached(
+                        "SELECT relative_path, missing_since_ns IS NOT NULL FROM files \
+                         WHERE destination = ?1 AND remote_path = ?2 AND source = ?3",
+                    )?
+                    .query_map(params![destination, remote_path, source], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let mut mark = tx.prepare_cached(
+                    "UPDATE files SET missing_since_ns = ?5 WHERE destination = ?1 \
+                     AND remote_path = ?2 AND source = ?3 AND relative_path = ?4",
+                )?;
+                for (path, missing) in stored {
+                    let since = match (present.contains(&path), missing) {
+                        (true, true) => None,
+                        (false, false) => Some(at_ns),
+                        _ => continue,
+                    };
+                    mark.execute(params![destination, remote_path, source, path, since])?;
+                }
+                tx.prepare_cached(
+                    "DELETE FROM files WHERE destination = ?1 AND remote_path = ?2 \
+                     AND source = ?3 AND missing_since_ns < ?4",
+                )?
+                .execute(params![
+                    destination,
+                    remote_path,
+                    source,
+                    forget_before_ns
+                ])?;
             }
         }
     }

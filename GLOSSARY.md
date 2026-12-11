@@ -120,6 +120,10 @@ _Avoid_: Target, endpoint
 The durable, machine-wide record shared by all users of a machine: the latest known state of every uploaded file and Archive, plus the history of every Run. Used to skip unchanged files and retry failed ones; losing it costs a full re-upload, not correctness.
 _Avoid_: Cache, checkpoint
 
+**Missing**:
+An Upload State entry whose file or Archive is no longer in its Source's listing. Forgotten after `state.missing_retention_days`; a file that comes back before that is not uploaded again unless it changed.
+_Avoid_: Deleted, orphan
+
 **Data Directory**:
 The machine-wide folder holding the Upload State, Staging Areas, logs, Reports and the lock. Created once by an administrator, who grants access to a shared group of accounts; everything inside is readable and writable by that group only.
 _Avoid_: Working folder, app data

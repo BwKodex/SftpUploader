@@ -8,7 +8,7 @@ use sftpuploader_core::config::Config;
 use sftpuploader_engine::fakes::{
     FAKE_MODIFIED, FakeClock, FakeRemote, FakeSecrets, FakeSource, FakeSources,
 };
-use sftpuploader_engine::state::{RunStatus, StateStore};
+use sftpuploader_engine::state::{FileKey, RunStatus, StateStore};
 use sftpuploader_engine::{
     Engine, EngineDeps, ExitCode, FileOutcome, RunEvent, RunRequest, RunResult, Totals,
 };
@@ -315,19 +315,11 @@ async fn every_run_is_recorded_in_the_run_history() {
 
 #[tokio::test(start_paused = true)]
 async fn run_history_past_its_retention_is_pruned_when_a_run_starts() {
-    let dir = tempfile::tempdir().unwrap();
-    let world = World {
-        store: StateStore::open_in(dir.path())
-            .unwrap()
-            .with_history_retention(std::time::Duration::from_secs(30 * 24 * 3600)),
-        _dir: dir,
-        ..World::new()
-    };
-    let (old, _) = world.run().await;
-    world
-        .clock
-        .advance(std::time::Duration::from_secs(31 * 24 * 3600));
-    let (recent, _) = world.run().await;
+    let world = World::new();
+    let config = format!("{CONFIG}\n[state]\nrun_files_retention_days = 30\n");
+    let (old, _) = world.run_config(&config).await;
+    world.clock.advance(days(31));
+    let (recent, _) = world.run_config(&config).await;
 
     let ids: Vec<_> = world
         .store
@@ -399,4 +391,73 @@ async fn rehash_all_catches_a_same_size_change_that_kept_its_modified_time() {
             failed: 0
         }
     );
+}
+
+fn days(n: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(n * 24 * 3600)
+}
+
+fn key(path: &str) -> FileKey {
+    FileKey {
+        destination: "sftp.example.invalid:22".to_owned(),
+        remote_path: "/upload/alpha".to_owned(),
+        source: "alpha".to_owned(),
+        relative_path: path.to_owned(),
+    }
+}
+
+fn known(store: &StateStore, path: &str) -> bool {
+    store.file_state(&key(path)).unwrap().is_some()
+}
+
+const MISSING_30: &str = r#"
+[sftp]
+host = "sftp.example.invalid"
+remote_root = "/upload"
+
+[state]
+missing_retention_days = 30
+
+[[source]]
+name = "alpha"
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_file_missing_from_its_source_past_the_retention_is_forgotten() {
+    let world = World::new();
+    world.run_config(MISSING_30).await;
+    world.source.remove_file("sub/b.bin");
+
+    world.clock.advance(days(1));
+    world.run_config(MISSING_30).await;
+    assert!(known(&world.store, "sub/b.bin"), "forgotten too early");
+
+    world.clock.advance(days(31));
+    world.run_config(MISSING_30).await;
+    assert!(!known(&world.store, "sub/b.bin"), "kept past the retention");
+    assert!(known(&world.store, "hello.txt"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_comes_back_starts_its_missing_time_again() {
+    let world = World::new();
+    world.run_config(MISSING_30).await;
+    world.source.remove_file("sub/b.bin");
+    world.clock.advance(days(1));
+    world.run_config(MISSING_30).await;
+
+    // Back for one Run (unchanged, so skipped), then gone again.
+    world
+        .source
+        .set_file("sub/b.bin", b"\x00\x01", FAKE_MODIFIED);
+    world.clock.advance(days(20));
+    let (back, _) = world.run_config(MISSING_30).await;
+    assert_eq!(back.totals.skipped, 2);
+    world.source.remove_file("sub/b.bin");
+    world.clock.advance(days(20));
+    world.run_config(MISSING_30).await;
+
+    world.clock.advance(days(20));
+    world.run_config(MISSING_30).await;
+    assert!(known(&world.store, "sub/b.bin"), "missing for 20 days only");
 }
