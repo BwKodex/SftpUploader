@@ -89,6 +89,8 @@ export class MockBackend {
   plan: PlanSummary_Serialize | null;
   runs: RunSummary_Serialize[];
   runFiles: Record<string, RunFileRow_Serialize[]>;
+  /** What `list_file_progress` answers per Run (files uploading now). */
+  fileProgress: Record<string, RunFileRow_Serialize[]> = {};
   calls: Call[] = [];
   /** The next `start_run` (or `retry_failed`) rejects with this error. */
   startError: AppError | null = null;
@@ -163,6 +165,8 @@ export class MockBackend {
         if (!files) throw { code: "notFound", message: `no Run ${String(args.runId)} in the Run History` } satisfies AppError;
         return files;
       }
+      case "list_file_progress":
+        return this.fileProgress[args.runId as string] ?? [];
       case "request_cancel":
         return this.runs.some((r) => r.runId === args.runId && r.state === "running");
       case "export_plan_summary":

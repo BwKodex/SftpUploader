@@ -3,6 +3,7 @@
 // save goes, overrides and revert, refused saves with problems, profiles,
 // write-only Secrets, the pattern check and the diagnostics preview).
 import type {
+  ConnectionTest_Serialize,
   AppError,
   DiagnosticsPreview,
   Layer,
@@ -184,6 +185,12 @@ export class SettingsMock {
     pattern.includes("(?=")
       ? { ok: false, error: "lookaround is not supported by the pattern dialect", suggestion: null, files: 0, matched: 0, captures: null, truncated: false }
       : { ok: true, error: null, suggestion: null, files: 120, matched: 7, captures: null, truncated: false };
+  /** What `test_connection` answers; by default a post-quantum connection. */
+  connectionTest: ConnectionTest_Serialize = {
+    ok: true,
+    message: "connected to sftp.example.invalid:22 (key exchange mlkem768x25519-sha256, post-quantum hybrid)",
+    presentedHostKey: null,
+  };
   /** Secret values the mock received (tests check they never come back). */
   readonly received: Record<string, string> = {};
   exportedTo: string | null = null;
@@ -204,6 +211,8 @@ export class SettingsMock {
       }
       case "test_pattern":
         return this.patternCheck(args.pattern as string);
+      case "test_connection":
+        return clone(this.connectionTest);
       case "list_profiles":
         return clone(this.profiles);
       case "duplicate_profile": {

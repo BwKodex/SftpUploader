@@ -21,7 +21,8 @@ use sftpuploader_engine::data_dir::{LockError, RunLock};
 use sftpuploader_engine::host_key::{HostKeyDecision, HostKeyPrompts};
 use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{
-    Engine, EngineDeps, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest, SourceSelection,
+    Engine, EngineDeps, FileOutcome, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest,
+    SourceSelection,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +59,18 @@ pub struct AttachedRun {
     pub run_id: RunId,
     /// True when the Run has ended (its events are still replayed).
     pub finished: bool,
+}
+
+/// What Settings' Test connection found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTest {
+    pub ok: bool,
+    /// One line: where and how it connected, or why it could not.
+    pub message: String,
+    /// The server's SHA-256 host key when none is pinned: what to pin
+    /// after checking it out of band.
+    pub presented_host_key: Option<String>,
 }
 
 /// The error every command returns.
@@ -358,6 +371,32 @@ impl RunHub {
         }
     }
 
+    /// Connects once to the saved Destination (its authentication, host-key
+    /// pin and key exchange policy) and closes again. A configuration with
+    /// errors is an [`AppError`]; a failed connection is a [`ConnectionTest`]
+    /// that is not `ok`.
+    pub async fn test_connection(&self) -> Result<ConnectionTest, AppError> {
+        let config = self.config()?;
+        let checked = sftpuploader_engine::connection::check_connection(
+            self.deps.remote.as_ref(),
+            &config.sftp,
+            self.deps.secrets.as_ref(),
+        )
+        .await;
+        Ok(match checked {
+            Ok(check) => ConnectionTest {
+                ok: true,
+                message: check.to_string(),
+                presented_host_key: None,
+            },
+            Err(e) => ConnectionTest {
+                ok: false,
+                message: e.to_string(),
+                presented_host_key: e.presented_host_key.map(|k| k.sha256),
+            },
+        })
+    }
+
     /// The Run History of the Data Directory, newest first: every account's
     /// and every surface's Runs. Blocking (SQLite).
     pub fn list_runs(&self) -> Result<Vec<RunSummary>, AppError> {
@@ -377,6 +416,24 @@ impl RunHub {
         }
         let files = state.run_files(run_id).map_err(io_error)?;
         Ok(files.into_iter().map(RunFileRow::from).collect())
+    }
+
+    /// The files the running Run `run_id` (any process's) is uploading now,
+    /// as Report lines with outcome Uploading; History polls it about once
+    /// a second while a running Run's Report is open. Blocking (SQLite).
+    pub fn list_file_progress(&self, run_id: RunId) -> Result<Vec<RunFileRow>, AppError> {
+        let state = self.history_state()?;
+        let files = state.in_flight(run_id).map_err(io_error)?;
+        Ok(files
+            .into_iter()
+            .map(|f| RunFileRow {
+                source: f.source,
+                path: f.relative_path,
+                outcome: FileOutcome::Uploading,
+                reason: None,
+                bytes_sent: None,
+            })
+            .collect())
     }
 
     /// Asks Run `run_id` to cancel: this window's own Run at once, another

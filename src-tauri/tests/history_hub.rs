@@ -9,6 +9,7 @@ use std::time::Duration;
 use sftpuploader_app::history::RunState;
 use sftpuploader_app::hub::{AppErrorCode, StartRun, StartRunMode};
 use sftpuploader_engine::data_dir::RunLock;
+use sftpuploader_engine::fakes::{FakeSource, FakeSources};
 use sftpuploader_engine::state::{RunRecord, RunStatus, StateStore};
 use sftpuploader_engine::{ExitCode, FileOutcome, RunEvent, Totals};
 use support::{Recorder, World, upload, uploaded_paths};
@@ -36,6 +37,37 @@ async fn wait_for(recorder: &Recorder, what: impl Fn(&RunEvent) -> bool) {
 
 fn prompted(e: &RunEvent) -> bool {
     matches!(e, RunEvent::HostKeyPrompt { .. })
+}
+
+#[tokio::test]
+async fn file_progress_lists_what_a_running_run_is_uploading_now() {
+    let world = World::new();
+    world.remote.ack_slowly(4096, Duration::from_millis(50));
+    let big = vec![7u8; 64 * 1024];
+    let hub = world.hub_with(FakeSources::new().with(
+        "alpha",
+        FakeSource::new().file("a1.txt", &big).file("a2.txt", &big),
+    ));
+    let window = Arc::new(Recorder::default());
+    let run_id = hub.start(upload(Some(&["alpha"])), window.clone()).unwrap();
+
+    let mut uploading = Vec::new();
+    for _ in 0..500 {
+        uploading = hub.list_file_progress(run_id).unwrap();
+        if !uploading.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!uploading.is_empty(), "a file shows as uploading");
+    for row in &uploading {
+        assert_eq!(row.source, "alpha");
+        assert!(["a1.txt", "a2.txt"].contains(&row.path.as_str()), "{row:?}");
+        assert_eq!(row.outcome, FileOutcome::Uploading);
+    }
+
+    assert_eq!(window.result().await.exit_code, ExitCode::Ok);
+    assert!(hub.list_file_progress(run_id).unwrap().is_empty());
 }
 
 #[tokio::test]

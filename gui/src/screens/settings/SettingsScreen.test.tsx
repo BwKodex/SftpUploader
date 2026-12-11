@@ -230,6 +230,42 @@ describe("the Settings screen", () => {
   });
 });
 
+describe("Test connection", () => {
+  it("connects once to the saved Destination and says how", async () => {
+    const { backend, user } = await openSettings();
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+
+    expect(backend.callsOf("test_connection")).toHaveLength(1);
+    const result = await screen.findByRole("status", { name: "Connection" });
+    expect(result).toHaveTextContent("connected to sftp.example.invalid:22 (key exchange mlkem768x25519-sha256, post-quantum hybrid)");
+  });
+
+  it("shows why it failed and the host key an unpinned server presents", async () => {
+    const { user } = await renderAppWith((backend) => {
+      backend.settings.connectionTest = {
+        ok: false,
+        message: "cannot connect to sftp.example.invalid:22: the server's host key is not pinned",
+        presentedHostKey: "SHA256:c2VydmVyLWtleS1mb3ItdGVzdHM",
+      };
+    });
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+
+    const result = await screen.findByRole("status", { name: "Connection" });
+    expect(result).toHaveTextContent("the server's host key is not pinned");
+    expect(result).toHaveTextContent("SHA256:c2VydmVyLWtleS1mb3ItdGVzdHM");
+    expect(result).toHaveClass("bad");
+  });
+
+  it("says unsaved changes are not part of the test", async () => {
+    const { user } = await openSettings();
+    await user.clear(screen.getByLabelText("Port"));
+    await user.type(screen.getByLabelText("Port"), "2222");
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    const result = await screen.findByRole("status", { name: "Connection" });
+    expect(result).toHaveTextContent("saved settings");
+  });
+});
+
 describe("the internal-error dialog", () => {
   it("appears on the backend's internal-error event and offers a diagnostics export", async () => {
     const { user } = await renderApp();

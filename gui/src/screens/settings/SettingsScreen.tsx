@@ -6,7 +6,15 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ScreenProps } from "../../app/screens";
 import { commands } from "../../ipc/bindings";
-import type { Layer, Problem, ProfileView_Serialize, SettingView_Serialize, SettingsView_Serialize, Value } from "../../ipc/bindings";
+import type {
+  ConnectionTest_Serialize,
+  Layer,
+  Problem,
+  ProfileView_Serialize,
+  SettingView_Serialize,
+  SettingsView_Serialize,
+  Value,
+} from "../../ipc/bindings";
 import { asAppError } from "../../run/RunContext";
 import { Tip } from "../../ui/Tip";
 import { DiagnosticsDialog } from "./DiagnosticsDialog";
@@ -36,6 +44,41 @@ function Problems({ problems, title }: { problems: Problem[]; title: string }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** Test connection: one connection to the saved Destination. */
+function ConnectionCheck({ unsaved }: { unsaved: boolean }) {
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<(ConnectionTest_Serialize & { unsaved: boolean }) | null>(null);
+  const run = async () => {
+    setTesting(true);
+    try {
+      setResult({ ...(await commands.testConnection()), unsaved });
+    } catch (e) {
+      setResult({ ok: false, message: asAppError(e).message, presentedHostKey: null, unsaved });
+    } finally {
+      setTesting(false);
+    }
+  };
+  return (
+    <div className="row">
+      <button disabled={testing} onClick={run}>
+        {testing ? "Testing…" : "Test connection"}
+      </button>
+      {result && (
+        <div role="status" aria-label="Connection" className={`small ${result.ok ? "good" : "bad"}`}>
+          {result.message}
+          {result.presentedHostKey && (
+            <div>
+              The server presents host key <span className="mono">{result.presentedHostKey}</span>; check it with the server's
+              administrator, then set it as the host key fingerprint.
+            </div>
+          )}
+          {result.unsaved && <div className="muted">Tested with the saved settings; your unsaved changes were not used.</div>}
+        </div>
+      )}
     </div>
   );
 }
@@ -158,6 +201,7 @@ export function SettingsScreen(_props: ScreenProps) {
       <section aria-labelledby="dest-h">
         <h3 id="dest-h">Destination</h3>
         <div className="fields">{destination.map((s) => field(s))}</div>
+        <ConnectionCheck unsaved={count > 0} />
       </section>
 
       <section aria-labelledby="sources-h">

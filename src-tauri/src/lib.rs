@@ -31,7 +31,7 @@ use sftpuploader_core::plan_summary::PlanSummary;
 use sftpuploader_core::restore::{RestoreEvent, RestoreReport, RestoreRequest};
 
 use crate::history::{RunFileRow, RunSummary};
-use crate::hub::{AppError, AppErrorCode, AttachedRun, RunHub, RunSink, StartRun};
+use crate::hub::{AppError, AppErrorCode, AttachedRun, ConnectionTest, RunHub, RunSink, StartRun};
 use crate::settings::{
     DiagnosticsPreview, PatternCheck, ProfileFolder, ProfileView, SaveOutcome, SecretView,
     Settings, SettingsEdit, SettingsView,
@@ -165,11 +165,29 @@ async fn list_run_files(
     blocking(move || hub.list_run_files(run_id)).await
 }
 
+/// The files a running Run is uploading now (History polls it while a
+/// running Run's Report is open).
+#[tauri::command]
+
+async fn list_file_progress(
+    hub: State<'_, RunHub>,
+    run_id: RunId,
+) -> Result<Vec<RunFileRow>, AppError> {
+    let hub = hub.inner().clone();
+    blocking(move || hub.list_file_progress(run_id)).await
+}
+
 /// Asks a running Run to cancel, this window's or another process's.
 /// False when it is not running.
 #[tauri::command]
 async fn request_cancel(hub: State<'_, RunHub>, run_id: RunId) -> Result<bool, AppError> {
     hub.request_cancel(run_id).await
+}
+
+/// Settings' Test connection: one connection to the saved Destination.
+#[tauri::command]
+async fn test_connection(hub: State<'_, RunHub>) -> Result<ConnectionTest, AppError> {
+    hub.test_connection().await
 }
 
 /// Writes the latest Dry Run's Plan Summary (masked JSON) to `path`.
@@ -399,6 +417,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             confirm_host_key,
             list_runs,
             list_run_files,
+            list_file_progress,
             request_cancel,
             export_plan_summary,
             restore,
@@ -407,6 +426,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             validate_settings,
             save_settings,
             test_pattern,
+            test_connection,
             list_profiles,
             duplicate_profile,
             import_profile,

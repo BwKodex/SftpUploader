@@ -40,6 +40,11 @@ export const commands = {
 	/** The local per-file Report of one past Run (real paths; stays local). */
 	listRunFiles: (runId: string, options?: InvokeOptions) => __TAURI_INVOKE<RunFileRow_Serialize[]>("list_run_files", { runId }, options),
 	/**
+	 * The files a running Run is uploading now (History polls it while a
+	 * running Run's Report is open).
+	 */
+	listFileProgress: (runId: string, options?: InvokeOptions) => __TAURI_INVOKE<RunFileRow_Serialize[]>("list_file_progress", { runId }, options),
+	/**
 	 * Asks a running Run to cancel, this window's or another process's.
 	 * False when it is not running.
 	 */
@@ -67,6 +72,8 @@ export const commands = {
 	saveSettings: (edits: SettingsEdit_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<SaveOutcome_Serialize>("save_settings", { edits }, options),
 	/** The rule editor's live pattern check: counts only, never file names. */
 	testPattern: (source: string | null, key: string | null, pattern: string, options?: InvokeOptions) => __TAURI_INVOKE<PatternCheck_Serialize>("test_pattern", { source, key, pattern }, options),
+	/** Settings' Test connection: one connection to the saved Destination. */
+	testConnection: (options?: InvokeOptions) => __TAURI_INVOKE<ConnectionTest_Serialize>("test_connection", undefined, options),
 	listProfiles: (options?: InvokeOptions) => __TAURI_INVOKE<ProfileView_Serialize[]>("list_profiles", undefined, options),
 	/** Copies a profile into the user's own folder under a new name. */
 	duplicateProfile: (name: string, newName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("duplicate_profile", { name, newName }, options),
@@ -215,6 +222,33 @@ export type AttachedRun = {
 	runId: string,
 	/**  True when the Run has ended (its events are still replayed). */
 	finished: boolean,
+};
+
+/**  What Settings' Test connection found. */
+export type ConnectionTest = ConnectionTest_Serialize | ConnectionTest_Deserialize;
+
+/**  What Settings' Test connection found. */
+export type ConnectionTest_Deserialize = {
+	ok: boolean,
+	/**  One line: where and how it connected, or why it could not. */
+	message: string,
+	/**
+	 *  The server's SHA-256 host key when none is pinned: what to pin
+	 *  after checking it out of band.
+	 */
+	presentedHostKey?: string | null,
+};
+
+/**  What Settings' Test connection found. */
+export type ConnectionTest_Serialize = {
+	ok: boolean,
+	/**  One line: where and how it connected, or why it could not. */
+	message: string,
+	/**
+	 *  The server's SHA-256 host key when none is pinned: what to pin
+	 *  after checking it out of band.
+	 */
+	presentedHostKey: string | null,
 };
 
 /**  Files no rule selected, so they followed the Packaging Policy. */

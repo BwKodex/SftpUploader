@@ -142,30 +142,47 @@ export function HistoryScreen({ navigate }: ScreenProps) {
           </tbody>
         </table>
       )}
-      {open && <Report runId={open} />}
+      {open && <Report runId={open} running={runs?.find((r) => r.runId === open)?.state === "running"} />}
     </section>
   );
 }
 
-/** The local per-file Report of one Run: real paths, never exported. */
-function Report({ runId }: { runId: string }) {
+/** The local per-file Report of one Run: real paths, never exported. A
+ * running Run's Report follows it about once a second, with the files it
+ * is uploading now. */
+function Report({ runId, running }: { runId: string; running: boolean }) {
   const [files, setFiles] = useState<RunFileRow[] | null>(null);
+  const [now, setNow] = useState<RunFileRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [failedOnly, setFailedOnly] = useState(false);
 
   useEffect(() => {
     let live = true;
     setFiles(null);
-    commands.listRunFiles(runId).then(
-      (f) => live && setFiles(f),
-      (e) => live && setError(asAppError(e).message),
-    );
+    setNow([]);
+    const load = () => {
+      commands.listRunFiles(runId).then(
+        (f) => live && setFiles(f),
+        (e) => live && setError(asAppError(e).message),
+      );
+      if (running) {
+        commands.listFileProgress(runId).then(
+          (f) => live && setNow(f),
+          () => live && setNow([]),
+        );
+      }
+    };
+    load();
+    const timer = running ? setInterval(load, 1000) : undefined;
     return () => {
       live = false;
+      if (timer) clearInterval(timer);
     };
-  }, [runId]);
+  }, [runId, running]);
 
-  const shown = (files ?? []).filter((f) => !failedOnly || f.outcome === "failed");
+  const done = files ?? [];
+  const all = [...done, ...now.filter((n) => !done.some((f) => f.source === n.source && f.path === n.path))];
+  const shown = all.filter((f) => !failedOnly || f.outcome === "failed");
   return (
     <section className="card" aria-label="Run Report">
       <div className="row">
@@ -176,8 +193,8 @@ function Report({ runId }: { runId: string }) {
         <span className="muted small">Local Report: it never leaves this machine. Unchanged (skipped) files have no line.</span>
       </div>
       {error && <div className="bad">{error}</div>}
-      {files && files.length === 0 && <div className="muted">No file lines for this Run (yet).</div>}
-      {files && files.length > 0 && (
+      {files && all.length === 0 && <div className="muted">No file lines for this Run (yet).</div>}
+      {all.length > 0 && (
         <table aria-label="Report">
           <thead>
             <tr>

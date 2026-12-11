@@ -95,6 +95,11 @@ impl World {
                     .file("a2.txt", b"alpha two"),
             )
             .with("beta", FakeSource::new().file("b1.txt", b"beta one"));
+        self.hub_with(sources)
+    }
+
+    /// A hub over other fake Sources.
+    pub fn hub_with(&self, sources: FakeSources) -> RunHub {
         let deps = EngineDeps {
             remote: Arc::new(self.remote.clone()),
             sources: Arc::new(sources),

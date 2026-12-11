@@ -26,11 +26,11 @@ Layout: a sidebar app (Upload, History, Restore, Settings, Help), dark theme by 
 ### IPC contract (from `contract.ts`)
 
 - Run: `start_run(req, events, progress)` (two Channels), `cancel_run`, `retry_failed`, `confirm_host_key`, `active_run` (re-attach after a window reload).
-- History: `list_runs`, `list_run_files`, `list_file_progress` (polled about 1 Hz only while the file table is expanded), `latest_plan_summary`, `export_plan_summary`.
-- Config: `get_config` (flat settings with layer, locked flag and machine value), `validate_config`, `save_config(patch, "auto")` returning where it wrote, `revert_override`, `add_source`, `remove_source`, `test_pattern` (match counts only, never file names).
-- Profiles: `list_profiles`, `save_profile`, `duplicate_profile`, `import_profile`, `export_profile`, `delete_profile`.
+- History: `list_runs`, `list_run_files`, `list_file_progress` (the files a running Run, of any process, is uploading now; polled about 1 Hz only while that Run's Report is open), `latest_plan_summary`, `export_plan_summary`.
+- Config: `settings_view` (flat settings with layer, locked flag and machine value), `validate_settings(edits)`, `save_settings(edits)` returning where it wrote, `test_pattern` (match counts only, never file names). Reverting an override, adding and removing a Source and saving a profile are edits in that one batch (`revert`, `addSource`, `removeSource`, `saveProfile`), so Save and Discard cover them and the backend validates them together; there are no separate `revert_override`, `add_source`, `remove_source` or `save_profile` commands.
+- Profiles: `list_profiles`, `duplicate_profile`, `import_profile`, `export_profile`, `delete_profile` (saving is the `saveProfile` edit above).
 - Secrets: `list_secrets`, `set_secret`, `clear_secret` (values never leave the backend).
-- Environment: `data_dir_status`, `test_connection`, `restore`, `about`, plus diagnostics export.
+- Environment: `test_connection` (Settings, Destination: one connection to the saved Destination; reports the key exchange, or the reason and the host key to pin), `restore`, `app_info`, plus diagnostics export. The Data Directory status is part of `upload_view` (`dataDir`, `dataDirReady`), which the first screen shows; there is no separate `data_dir_status`.
 
 Types are generated from Rust (tauri-specta); the hand-written `contract.ts` is a sketch to be superseded.
 

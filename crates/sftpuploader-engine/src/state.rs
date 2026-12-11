@@ -611,6 +611,31 @@ impl StateStore {
             .unwrap_or(false))
     }
 
+    /// The files `run_id` is uploading now (committed in-flight records),
+    /// by Source then path.
+    pub fn in_flight(&self, run_id: RunId) -> Result<Vec<InFlight>, StateError> {
+        let db = self.reader()?;
+        let mut stmt = db.prepare(
+            "SELECT destination, source, relative_path, partial_path FROM in_flight \
+             WHERE run_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![run_id.to_string()], |row| {
+            Ok(InFlight {
+                destination: row.get(0)?,
+                source: row.get(1)?,
+                relative_path: row.get(2)?,
+                partial_path: row.get(3)?,
+            })
+        })?;
+        let mut files: Vec<InFlight> = rows.collect::<Result<_, _>>()?;
+        files.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| compare_paths(&a.relative_path, &b.relative_path))
+        });
+        Ok(files)
+    }
+
     /// The recorded file outcomes of one Run, by Source then path.
     pub fn run_files(&self, run_id: RunId) -> Result<Vec<RunFileRecord>, StateError> {
         let db = self.reader()?;

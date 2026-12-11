@@ -94,6 +94,28 @@ describe("the local per-file Report", () => {
     expect(within(rows[0]).getByText("g1/img_0002.tif")).toBeInTheDocument();
     expect(within(rows[0]).getByText("upload failed: permission denied")).toBeInTheDocument();
   });
+
+  it("of a running Run shows what it is uploading now and follows it about once a second", async () => {
+    const { backend, user } = await openHistory();
+    backend.fileProgress[fixtures.RUN.running] = [{ source: "scans", path: "g2/img_0007.tif", outcome: "uploading", reason: null, bytesSent: null }];
+
+    await user.click(within(rowOf(fixtures.RUN.running)).getByRole("button", { name: "Report" }));
+    const report = await screen.findByRole("table", { name: "Report" });
+    expect(await within(report).findByText("g2/img_0007.tif")).toBeInTheDocument();
+    expect(within(report).getByText("uploading")).toBeInTheDocument();
+
+    backend.fileProgress[fixtures.RUN.running] = [{ source: "scans", path: "g2/img_0008.tif", outcome: "uploading", reason: null, bytesSent: null }];
+    expect(await within(report).findByText("g2/img_0008.tif", {}, { timeout: 2500 })).toBeInTheDocument();
+    expect(within(report).queryByText("g2/img_0007.tif")).not.toBeInTheDocument();
+  });
+
+  it("of a finished Run is not polled", async () => {
+    const { backend, user } = await openHistory();
+    await user.click(within(rowOf(fixtures.RUN.failed)).getByRole("button", { name: "Report" }));
+    await screen.findByRole("table", { name: "Report" });
+    await act(() => new Promise((r) => setTimeout(r, 1200)));
+    expect(backend.callsOf("list_file_progress")).toHaveLength(0);
+  });
 });
 
 describe("Plan Summary export", () => {
