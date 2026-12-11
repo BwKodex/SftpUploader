@@ -13,6 +13,7 @@ use super::{AuthMethod, Config, RuleKind, SCHEMA_VERSION, SourceType};
 
 /// How bad a [`Problem`] is. Errors stop a Run (exit 2); warnings do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum Severity {
     Error,
@@ -21,6 +22,7 @@ pub enum Severity {
 
 /// One configuration problem, with the key path it concerns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct Problem {
     pub severity: Severity,

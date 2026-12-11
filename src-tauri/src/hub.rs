@@ -1,0 +1,283 @@
+//! The run hub: the engine in-process behind the GUI's run commands.
+//!
+//! One Run at a time. The hub takes the run lock itself (the engine does
+//! not), keeps every event of the current (or last) Run and the latest
+//! progress snapshot, and forwards both to one window through a [`RunSink`].
+//! A reloaded window calls [`RunHub::attach`] with a new sink: it gets the
+//! events so far again, then the live ones, and the old sink gets nothing
+//! more. Tauri-free, so it is tested with the engine fakes.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use sftpuploader_core::config::{ConfigInputs, Severity, load};
+use sftpuploader_engine::data_dir::{LockError, RunLock};
+use sftpuploader_engine::state::StateStore;
+use sftpuploader_engine::{
+    Engine, EngineDeps, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest, SourceSelection,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Where a Run's events and progress go: the window's two Channels.
+pub trait RunSink: Send + Sync {
+    /// Delivers one event (lossless, in order). False when the window is gone.
+    fn event(&self, event: &RunEvent) -> bool;
+    /// Delivers the latest progress snapshot. False when the window is gone.
+    fn progress(&self, snapshot: &ProgressSnapshot) -> bool;
+}
+
+/// What the Upload screen asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StartRun {
+    pub mode: StartRunMode,
+    /// The checked Sources; `None` means every enabled Source.
+    pub sources: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum StartRunMode {
+    Upload,
+    DryRun,
+}
+
+/// The Run a window attached to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedRun {
+    pub run_id: RunId,
+    /// True when the Run has ended (its events are still replayed).
+    pub finished: bool,
+}
+
+/// The error every command returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: AppErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AppErrorCode {
+    /// The configuration has errors (exit code 2 for a Headless Run).
+    ConfigError,
+    /// No Data Directory: an administrator has to create it.
+    DataDirMissing,
+    /// Another Run holds the run lock (exit code 4).
+    LockHeld,
+    /// This window already has a Run going.
+    RunActive,
+    NotFound,
+    Io,
+}
+
+impl AppError {
+    pub fn new(code: AppErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AppError {}
+
+struct Current {
+    run_id: RunId,
+    backlog: Vec<RunEvent>,
+    latest: ProgressSnapshot,
+    sink: Option<Arc<dyn RunSink>>,
+    cancel: CancellationToken,
+    finished: bool,
+}
+
+/// Starts, streams, cancels and re-attaches GUI Runs. Cheap to clone.
+#[derive(Clone)]
+pub struct RunHub {
+    deps: EngineDeps,
+    inputs: Arc<ConfigInputs>,
+    current: Arc<Mutex<Option<Current>>>,
+}
+
+impl RunHub {
+    pub fn new(deps: EngineDeps, inputs: ConfigInputs) -> Self {
+        Self {
+            deps,
+            inputs: Arc::new(inputs),
+            current: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The configuration inputs every command reads.
+    pub fn inputs(&self) -> &ConfigInputs {
+        &self.inputs
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Current>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts a Run whose events and progress go to `sink`.
+    ///
+    /// # Panics
+    /// Outside a Tokio runtime.
+    pub fn start(&self, request: StartRun, sink: Arc<dyn RunSink>) -> Result<RunId, AppError> {
+        let mut current = self.lock();
+        if current.as_ref().is_some_and(|c| !c.finished) {
+            return Err(AppError::new(
+                AppErrorCode::RunActive,
+                "a Run is already going; wait for it to end or cancel it",
+            ));
+        }
+
+        let loaded = load(&self.inputs);
+        let errors: Vec<String> = loaded
+            .problems()
+            .iter()
+            .filter(|p| p.severity == Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        let Ok(config) = loaded.into_config() else {
+            return Err(AppError::new(AppErrorCode::ConfigError, errors.join("\n")));
+        };
+
+        let data_dir = config.data_dir();
+        if !data_dir.is_dir() {
+            return Err(AppError::new(
+                AppErrorCode::DataDirMissing,
+                format!(
+                    "no Data Directory at {}; an administrator creates it once with \
+                     `sftpuploader --init-data-dir`",
+                    data_dir.display()
+                ),
+            ));
+        }
+        let run_lock = RunLock::acquire(&data_dir).map_err(|e| match e {
+            LockError::Held { .. } => AppError::new(AppErrorCode::LockHeld, e.to_string()),
+            _ => AppError::new(AppErrorCode::Io, e.to_string()),
+        })?;
+        let state = StateStore::open_in(&data_dir)
+            .map_err(|e| AppError::new(AppErrorCode::ConfigError, e.to_string()))?;
+
+        let mode = match request.mode {
+            StartRunMode::Upload => RunMode::Upload,
+            StartRunMode::DryRun => RunMode::DryRun,
+        };
+        let sources = match request.sources {
+            None => SourceSelection::All,
+            Some(names) => SourceSelection::Only(names),
+        };
+        let engine = Engine::new(self.deps.clone()).with_state(state);
+        let mut handle = engine.start(RunRequest {
+            config,
+            mode,
+            sources,
+        });
+        let run_id = handle.run_id();
+        let mut events = handle.events();
+        let mut progress = handle.progress();
+        *current = Some(Current {
+            run_id,
+            backlog: Vec::new(),
+            latest: progress.latest(),
+            sink: Some(sink),
+            cancel: handle.cancel_token(),
+            finished: false,
+        });
+        drop(current);
+
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let (mut events_open, mut progress_open) = (true, true);
+            let mut saw_finished = false;
+            while events_open || progress_open {
+                tokio::select! {
+                    event = events.recv(), if events_open => match event {
+                        Some(event) => {
+                            saw_finished |= matches!(event, RunEvent::Finished { .. });
+                            hub.push_event(run_id, event);
+                        }
+                        None => events_open = false,
+                    },
+                    snapshot = progress.changed(), if progress_open => match snapshot {
+                        Some(snapshot) => hub.push_progress(run_id, snapshot),
+                        None => progress_open = false,
+                    },
+                }
+            }
+            let result = handle.join().await;
+            drop(run_lock);
+            if !saw_finished {
+                // The Run panicked: the window still learns how it ended.
+                hub.push_event(run_id, RunEvent::Finished { result });
+            }
+            if let Some(c) = hub.lock().as_mut().filter(|c| c.run_id == run_id) {
+                c.finished = true;
+            }
+        });
+        Ok(run_id)
+    }
+
+    fn push_event(&self, run_id: RunId, event: RunEvent) {
+        let mut current = self.lock();
+        let Some(c) = current.as_mut().filter(|c| c.run_id == run_id) else {
+            return;
+        };
+        if c.sink.as_ref().is_some_and(|s| !s.event(&event)) {
+            c.sink = None;
+        }
+        c.backlog.push(event);
+    }
+
+    fn push_progress(&self, run_id: RunId, snapshot: ProgressSnapshot) {
+        let mut current = self.lock();
+        let Some(c) = current.as_mut().filter(|c| c.run_id == run_id) else {
+            return;
+        };
+        if c.sink.as_ref().is_some_and(|s| !s.progress(&snapshot)) {
+            c.sink = None;
+        }
+        c.latest = snapshot;
+    }
+
+    /// Re-attaches a (reloaded) window to the current or last Run: replays
+    /// its events, sends the latest snapshot, then streams to `sink` only.
+    /// `None` when no Run has started since the app launched.
+    pub fn attach(&self, sink: Arc<dyn RunSink>) -> Option<AttachedRun> {
+        let mut current = self.lock();
+        let c = current.as_mut()?;
+        for event in &c.backlog {
+            sink.event(event);
+        }
+        sink.progress(&c.latest);
+        c.sink = Some(sink);
+        Some(AttachedRun {
+            run_id: c.run_id,
+            finished: c.finished,
+        })
+    }
+
+    /// Asks the active Run `run_id` to stop (it ends with exit code 130).
+    pub fn cancel(&self, run_id: RunId) -> Result<(), AppError> {
+        match self.lock().as_ref() {
+            Some(c) if c.run_id == run_id && !c.finished => {
+                c.cancel.cancel();
+                Ok(())
+            }
+            _ => Err(AppError::new(
+                AppErrorCode::NotFound,
+                format!("no active Run {run_id}"),
+            )),
+        }
+    }
+}

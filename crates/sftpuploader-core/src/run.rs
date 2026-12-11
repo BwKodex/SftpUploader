@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 /// The process exit codes (docs/spec/parity-and-cli.md). Every surface maps a
 /// Run to one of these; scheduler samples depend on the numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum ExitCode {
     /// 0: everything delivered.
@@ -40,6 +41,7 @@ impl ExitCode {
 
 /// The status of one file in a Run (GLOSSARY "File Outcome").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum FileOutcome {
     Pending,

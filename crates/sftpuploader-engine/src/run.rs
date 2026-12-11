@@ -111,6 +111,7 @@ impl RunRequest {
 /// Dry Run, Scan and Retry are modes of a Run. Only `Upload` is implemented
 /// so far; the others end with [`ExitCode::ConfigError`] and a warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum RunMode {
     Upload,
@@ -125,6 +126,7 @@ pub enum RunMode {
 
 /// Which Sources a Run covers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum SourceSelection {
     /// Every enabled Source.
@@ -135,6 +137,7 @@ pub enum SourceSelection {
 
 /// Coarse steps of a Run, reported in events and progress snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
     Starting,
@@ -151,6 +154,7 @@ pub enum Phase {
 /// one event per byte. Ends with exactly one `Finished` (unless the Run
 /// panicked; `join` then reports exit code 70).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum RunEvent {
     #[serde(rename_all = "camelCase")]
@@ -158,6 +162,7 @@ pub enum RunEvent {
         run_id: RunId,
         mode: RunMode,
         #[serde(with = "time::serde::rfc3339")]
+        #[cfg_attr(feature = "specta", specta(type = String))]
         at: OffsetDateTime,
     },
     /// `source` is `None` for Run-wide phases (connecting, finished).
@@ -218,6 +223,7 @@ pub enum RunEvent {
 
 /// File counts of a Run (Source files only, never Tool files).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct Totals {
     pub succeeded: u64,
@@ -227,19 +233,23 @@ pub struct Totals {
 
 /// How a Run ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct RunResult {
     pub run_id: RunId,
     pub exit_code: ExitCode,
     pub totals: Totals,
     #[serde(with = "time::serde::rfc3339")]
+    #[cfg_attr(feature = "specta", specta(type = String))]
     pub started_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
+    #[cfg_attr(feature = "specta", specta(type = String))]
     pub finished_at: OffsetDateTime,
 }
 
 /// One file or Archive uploading now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveTransfer {
     pub source: String,
@@ -254,6 +264,7 @@ pub struct ActiveTransfer {
 /// phase changes). The last one of a Run has phase `Finished` and no active
 /// transfers, which clears any speed display.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressSnapshot {
     pub run_id: RunId,

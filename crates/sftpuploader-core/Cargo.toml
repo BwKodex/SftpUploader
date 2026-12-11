@@ -13,6 +13,8 @@ default = []
 # Test tiers, off by default (docs/spec/delivery.md).
 container-tests = []
 scale-tests = []
+# Derive `specta::Type` on the types the GUI receives (src-tauri only).
+specta = ["dep:specta"]
 
 [dependencies]
 serde.workspace = true
@@ -24,6 +26,7 @@ time.workspace = true
 uuid.workspace = true
 crc32fast.workspace = true
 regex.workspace = true
+specta = { workspace = true, optional = true }
 
 [dev-dependencies]
 jsonschema.workspace = true
