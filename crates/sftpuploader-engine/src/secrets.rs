@@ -64,12 +64,26 @@ pub trait SecretProvider: Send + Sync {
     fn get(&self, name: &str) -> Option<Secret>;
 }
 
-/// Reads Secrets from environment variables only (no `_FILE`, no store yet).
+/// Reads Secrets from the environment only (no store yet): the variable
+/// `NAME` itself, else `NAME_FILE` naming a file that holds the value. One
+/// trailing line break of the file is dropped. An unreadable file reads as
+/// unset.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EnvSecrets;
 
 impl SecretProvider for EnvSecrets {
     fn get(&self, name: &str) -> Option<Secret> {
-        std::env::var(name).ok().map(Secret::new)
+        if let Ok(value) = std::env::var(name) {
+            return Some(Secret::new(value));
+        }
+        let path = std::env::var_os(format!("{name}_FILE"))?;
+        let mut value = Zeroizing::new(std::fs::read_to_string(path).ok()?);
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
+            }
+        }
+        Some(Secret(value))
     }
 }

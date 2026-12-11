@@ -47,6 +47,11 @@ regex = "1"
 russh = "=0.66.1"
 russh-sftp = "=4.0.0"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+# S3 Source: rusty-s3 signs requests (sans-IO), reqwest sends them over
+# rustls with aws-lc-rs (already in the tree through russh).
+rusty-s3 = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+futures-util = { version = "0.3", default-features = false }
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
