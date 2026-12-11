@@ -4,9 +4,10 @@
 
 use sftpuploader_core::config::{Config, ConfigInputs, Severity, load};
 use sftpuploader_engine::data_dir::RunLock;
+use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{
-    Engine, EngineDeps, ProgressSnapshot, ProgressWatch, RunEvent, RunEvents, RunHandle, RunMode,
-    RunRequest, RunResult, SourceSelection,
+    Engine, EngineDeps, ProgressSnapshot, ProgressWatch, RunEvent, RunEvents, RunHandle, RunId,
+    RunMode, RunRequest, RunResult, SourceSelection,
 };
 
 use super::log::Log;
@@ -87,6 +88,37 @@ impl Runner {
     /// The mode of the active Run.
     pub fn active_mode(&self) -> Option<&RunMode> {
         self.active.as_ref().map(|run| &run.mode)
+    }
+
+    /// The id of the active Run.
+    pub fn active_run_id(&self) -> Option<RunId> {
+        self.active.as_ref().map(|run| run.handle.run_id())
+    }
+
+    /// Asks Run `run_id` to cancel: the active Run of this terminal UI
+    /// directly, any other one (another process, another account) through
+    /// the Upload State, which that Run polls. Returns true when asked.
+    pub fn request_cancel(&self, state: &StateStore, run_id: RunId, log: &mut Log) -> bool {
+        if self.active_run_id() == Some(run_id) {
+            self.cancel();
+            log.info("cancelling the Run");
+            return true;
+        }
+        let engine = Engine::new(self.deps.clone()).with_state(state.clone());
+        match self.runtime.block_on(engine.request_cancel(run_id)) {
+            Ok(true) => {
+                log.info(format!("cancel requested for Run {run_id}"));
+                true
+            }
+            Ok(false) => {
+                log.warn(format!("Run {run_id} is not running"));
+                false
+            }
+            Err(e) => {
+                log.error(format!("cannot request cancel: {e}"));
+                false
+            }
+        }
     }
 
     /// The latest progress snapshot of the active Run.

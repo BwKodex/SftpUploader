@@ -1,8 +1,10 @@
 //! The pages behind the tab bar. Each page is one module implementing
 //! [`Page`]; [`super::app::Tui::new`] builds the list from [`build`], so a
-//! page can be replaced (History, Settings, Help are placeholders until
-//! their tickets) without touching the shell or the other pages.
+//! page can be replaced (Settings is a placeholder until its ticket)
+//! without touching the shell or the other pages.
 
+pub mod help;
+pub mod history;
 mod placeholder;
 pub mod upload;
 
@@ -69,6 +71,16 @@ pub trait Page {
         &[]
     }
 
+    /// What `?` shows for the page or its selected row: the help text a
+    /// GUI tooltip would show.
+    fn tip(&self, ctx: &Context) -> Tip;
+
+    /// True while the page edits text (a path field): every key then goes
+    /// to the page, `?` and the page keys included.
+    fn captures_keys(&self) -> bool {
+        false
+    }
+
     /// True while the page holds edits that would be lost on quit (Ctrl+Q
     /// then asks first).
     fn has_unsaved_changes(&self) -> bool {
@@ -76,12 +88,22 @@ pub trait Page {
     }
 }
 
-/// The pages of the terminal UI, in tab order.
+/// A `?` help text, shown over the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tip {
+    pub title: String,
+    pub text: String,
+}
+
+/// The pages of the terminal UI, in tab order. Help is built last, from the
+/// other pages' key tables.
 pub fn build(ctx: &Context) -> Vec<Box<dyn Page>> {
-    vec![
+    let mut pages: Vec<Box<dyn Page>> = vec![
         Box::new(upload::UploadPage::new(ctx)),
-        Box::new(placeholder::Placeholder(PageId::History)),
+        Box::new(history::HistoryPage::new()),
         Box::new(placeholder::Placeholder(PageId::Settings)),
-        Box::new(placeholder::Placeholder(PageId::Help)),
-    ]
+    ];
+    let keys: Vec<_> = pages.iter().map(|p| (p.id(), p.key_hints())).collect();
+    pages.push(Box::new(help::HelpPage::new(&keys)));
+    pages
 }
