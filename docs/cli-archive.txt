@@ -4,6 +4,7 @@
 # The GUI embeds the same docs/*.md files as Help topics (one source).
 # Scheduler samples are not listed: they are built into the binary
 # (`sftpuploader print-scheduler-sample <kind>`).
+README.md
 LICENSE
 docs/scheduling.md
 docs/first-launch.md
