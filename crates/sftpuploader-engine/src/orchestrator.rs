@@ -289,6 +289,9 @@ impl Run {
 
         let remote_dir = self.config.remote_path_of(config);
         let plans = self.plan(name, &remote_dir, source, &files).await?;
+        let plans = self
+            .verify_unchanged(session, name, &remote_dir, &files, plans)
+            .await?;
         let (count, bytes) = files
             .iter()
             .zip(&plans)
@@ -545,6 +548,77 @@ impl Run {
         }
         let (size, sha256) = hashing.finish();
         size == stored.size && sha256.eq_ignore_ascii_case(&stored.sha256)
+    }
+
+    /// Checks the files planned as unchanged against the server
+    /// (`upload.verify_remote`). One that no longer matches, or that cannot
+    /// be checked on a server that should be readable, is uploaded again.
+    async fn verify_unchanged(
+        &mut self,
+        session: &mut dyn RemoteSession,
+        name: &str,
+        remote_dir: &str,
+        files: &[SourceFile],
+        mut plans: Vec<Plan>,
+    ) -> Result<Vec<Plan>, Stop> {
+        let level = self.config.upload.verify_remote;
+        for (file, plan) in files.iter().zip(plans.iter_mut()) {
+            let Plan::Skip(node) = plan else { continue };
+            let (verify, warning) = self.access.should_verify(level);
+            if let Some(warning) = warning {
+                self.warn(None, warning);
+            }
+            if !verify {
+                break;
+            }
+            self.check_cancelled()?;
+            self.emit(RunEvent::FileOutcome {
+                source: name.to_owned(),
+                path: file.relative_path.clone(),
+                outcome: FileOutcome::Verifying,
+                reason: None,
+                bytes_sent: None,
+                upload_time: None,
+            });
+            let verifier = Verifier {
+                level,
+                command: &self.config.upload.verify_command,
+                timeout: Duration::from_secs(self.config.upload.verify_timeout_seconds),
+            };
+            let target = join_remote(remote_dir, &file.relative_path);
+            let upload_again = match verifier
+                .verify(session, &target, node.size, &node.sha256)
+                .await
+            {
+                Verdict::Verified => false,
+                Verdict::Mismatch(how) => {
+                    self.warn(
+                        Some(name),
+                        format!("{}: uploading again: {how}", file.relative_path),
+                    );
+                    true
+                }
+                Verdict::CannotVerify(error) => match self.access.unverifiable(&error) {
+                    Unverifiable::Accept(warning) => {
+                        if let Some(warning) = warning {
+                            self.warn(None, warning);
+                        }
+                        false
+                    }
+                    Unverifiable::Fail(reason) => {
+                        self.warn(
+                            Some(name),
+                            format!("{}: uploading again: {reason}", file.relative_path),
+                        );
+                        true
+                    }
+                },
+            };
+            if upload_again {
+                *plan = Plan::Upload;
+            }
+        }
+        Ok(plans)
     }
 
     /// Verifies a written file (`upload.verify_after_upload`), then renames
