@@ -85,6 +85,11 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # Terminal UI (docs/spec/ui.md): ratatui on crossterm 0.29 (re-exported as
 # `ratatui::crossterm`, so the two never disagree on versions).
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
+# Logging (docs/spec/delivery.md): our own layer on the registry; the
+# `log` bridge carries russh's records into the same sinks.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "env-filter"] }
+tracing-log = { version = "0.2", default-features = false, features = ["std", "log-tracer"] }
 # Test-only
 insta = "1"
 portable-pty = "0.9"

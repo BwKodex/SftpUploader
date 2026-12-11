@@ -50,6 +50,7 @@ fn a_headless_run_that_cannot_connect_prints_the_summary_line_and_exits_3() {
         .arg("--data-dir")
         .arg(&data_dir)
         .env("SFTPUPLOADER_SFTP_PASSWORD", "unused")
+        .env("SFTPUPLOADER_LOGGING__DIRECTORY", dir.path().join("logs"))
         .output()
         .expect("binary runs");
 

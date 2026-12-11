@@ -1,23 +1,34 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod console;
+pub mod diagnostics;
 pub mod dry_run;
 pub mod restore;
 pub mod scheduler_samples;
 pub mod secrets;
 pub mod tui;
 
+mod guard;
+pub use guard::run_guarded;
+
 use std::io::Write;
 use std::path::Path;
 
-use sftpuploader_core::config::{ConfigInputs, LoadedConfig, Problem, Severity, load};
+use std::io::IsTerminal;
+use std::time::Duration;
+
+use sftpuploader_core::config::{Config, ConfigInputs, LoadedConfig, Problem, Severity, load};
 use sftpuploader_core::profile::{self, ProfileStore};
 use sftpuploader_core::run::ExitCode;
 use sftpuploader_engine::data_dir::{self, LockError, RunLock};
-use sftpuploader_engine::state::StateStore;
-use sftpuploader_engine::{
-    Engine, EngineDeps, FileOutcome, RunEvent, RunId, RunMode, RunRequest, RunResult,
+use sftpuploader_engine::logging::{
+    self, LogHandle, LogPane, LogSetup, Logging, Redactor, Surface, config_secret_names,
 };
+use sftpuploader_engine::state::StateStore;
+use sftpuploader_engine::{Engine, EngineDeps, Phase, RunId, RunMode, RunRequest, RunResult};
+
+use crate::console::{Console, console_line, status_line_wanted};
 
 use crate::dry_run::{SourceArg, selection};
 use time::format_description::well_known::Rfc3339;
@@ -185,7 +196,8 @@ fn headless(
         );
         return ExitCode::ConfigError.code();
     }
-    let data_dir = match data_dir {
+    let target = data_dir;
+    let data_dir = match &target {
         DataDir::None => None,
         DataDir::Given(dir) => Some(dir.to_path_buf()),
         DataDir::FromConfig => Some(config.data_dir()),
@@ -210,6 +222,27 @@ fn headless(
             return ExitCode::Internal.code();
         }
     };
+    let binary = matches!(target, DataDir::FromConfig);
+    let logging = headless_logging(&config, &deps, binary, stderr);
+    // The binary logs process-wide (engine tasks, panics on any thread);
+    // library callers, which may run several Runs, on this thread only.
+    let _scope = logging.as_ref().and_then(|(logging, _)| {
+        if binary && logging.install_global().is_ok() {
+            None
+        } else {
+            Some(logging.set_default())
+        }
+    });
+    let pane = logging.as_ref().and_then(|(_, handle)| handle.pane());
+    let status = binary
+        && status_line_wanted(std::io::stderr().is_terminal(), &|name| {
+            std::env::var(name).ok()
+        });
+    let mut console = if status {
+        Console::with_status(stderr, terminal_width)
+    } else {
+        Console::plain(stderr)
+    };
     let result = runtime.block_on(async {
         let mut engine = Engine::new(deps).with_profiles(ProfileStore::for_inputs(inputs));
         if let Some(state) = state {
@@ -226,10 +259,35 @@ fn headless(
                 cancel.cancel();
             }
         });
+        let progress = handle.progress();
         let mut events = handle.events();
-        while let Some(event) = events.recv().await {
-            log_event(stderr, &event);
+        let mut status_tick = tokio::time::interval(STATUS_EVERY);
+        let mut progress_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(event) => logging::log_run_event(&event),
+                    None => break,
+                },
+                _ = status_tick.tick(), if console.has_status_line() => {
+                    console.status(&logging::status_text(&progress.latest()));
+                }
+                _ = progress_tick.tick() => {
+                    let snapshot = progress.latest();
+                    if snapshot.phase == Phase::Uploading {
+                        tracing::info!(
+                            target: "sftpuploader::progress",
+                            "{}",
+                            logging::progress_line(&snapshot)
+                        );
+                    }
+                }
+            }
+            drain(pane.as_ref(), &mut console);
         }
+        drain(pane.as_ref(), &mut console);
+        console.clear_status();
         signals.abort();
         handle.join().await
     });
@@ -371,46 +429,51 @@ pub fn list_runs(data_dir: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write
     ExitCode::Ok.code()
 }
 
-/// Minimal stderr log until the logging ticket brings `tracing`.
-fn log_event(stderr: &mut dyn Write, event: &RunEvent) {
-    let line = match event {
-        RunEvent::Warning { source, message } => match source {
-            Some(source) => format!("warning: {source}: {message}"),
-            None => format!("warning: {message}"),
-        },
-        RunEvent::KexNegotiated {
-            algorithm,
-            post_quantum,
-        } => format!(
-            "key exchange: {algorithm} ({})",
-            if *post_quantum {
-                "post-quantum hybrid"
-            } else {
-                "classical"
-            }
-        ),
-        RunEvent::FileOutcome {
-            source,
-            path,
-            outcome: FileOutcome::Failed,
-            reason,
-            ..
-        } => format!(
-            "failed: {source}/{path}: {}",
-            reason.as_deref().unwrap_or("")
-        ),
-        RunEvent::ToolFile {
-            source,
-            name,
-            outcome: FileOutcome::Failed,
-            reason,
-        } => format!(
-            "failed: {source}/{name}: {}",
-            reason.as_deref().unwrap_or("")
-        ),
-        _ => return,
+/// How often the live status line is redrawn.
+const STATUS_EVERY: Duration = Duration::from_millis(500);
+/// How often the log file gets a `progress:` line while uploading.
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// The Headless Run's logging: the file (for the binary, or wherever
+/// `logging.directory` says) plus the console queue at `logging.level`
+/// (none with `logging.console = never`), redacting the Secrets the Run can
+/// read. A log folder that cannot be used is reported and the Run goes on
+/// without a file.
+fn headless_logging(
+    config: &Config,
+    deps: &EngineDeps,
+    binary: bool,
+    stderr: &mut dyn Write,
+) -> Option<(Logging, LogHandle)> {
+    let env = |name: &str| std::env::var(name).ok();
+    let setup = || {
+        let redactor = Redactor::from_provider(&*deps.secrets, config_secret_names(Some(config)));
+        LogSetup::from_config(Surface::Headless, config, &env).redactor(redactor)
     };
-    let _ = writeln!(stderr, "{line}");
+    let mut first = setup();
+    if !binary && config.logging.directory.is_none() {
+        first = first.no_file();
+    }
+    let logging = match first.build() {
+        Ok(logging) => logging,
+        Err(e) => {
+            let _ = writeln!(stderr, "sftpuploader: {e}; logging to stderr only");
+            setup().no_file().directives(None).build().ok()?
+        }
+    };
+    let handle = logging.handle();
+    Some((logging, handle))
+}
+
+/// Prints what the pane queue holds.
+fn drain(pane: Option<&LogPane>, console: &mut Console<'_>) {
+    for record in pane.map(LogPane::drain).unwrap_or_default() {
+        console.line(&console_line(&record));
+    }
+}
+
+fn terminal_width() -> usize {
+    ratatui::crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w))
 }
 
 /// `--validate-config`: prints every problem to `stdout` (errors first, then

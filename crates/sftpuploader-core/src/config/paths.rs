@@ -40,3 +40,21 @@ pub fn account_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
             .map(|d| d.join("sftpuploader"))
     }
 }
+
+/// The per-account log folder (docs/spec/delivery.md):
+/// `$XDG_STATE_HOME/sftpuploader/logs` (else `~/.local/state/sftpuploader/logs`)
+/// on Linux, `~/Library/Logs/SftpUploader` on macOS,
+/// `%LOCALAPPDATA%\SftpUploader\logs` on Windows. None when the home folder
+/// is unknown.
+pub fn default_log_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        env("LOCALAPPDATA").map(|d| PathBuf::from(d).join("SftpUploader").join("logs"))
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| PathBuf::from(h).join("Library/Logs/SftpUploader"))
+    } else {
+        env("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .map(|d| d.join("sftpuploader").join("logs"))
+    }
+}

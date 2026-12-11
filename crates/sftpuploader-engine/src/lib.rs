@@ -8,8 +8,10 @@
 mod archives;
 pub mod clock;
 pub mod data_dir;
+pub mod diagnostics;
 pub mod fakes;
 mod hashing;
+pub mod logging;
 mod meter;
 mod orchestrator;
 pub mod remote;

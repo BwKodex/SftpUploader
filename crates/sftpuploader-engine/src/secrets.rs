@@ -163,6 +163,21 @@ impl LayeredSecrets {
         self.store.as_ref()
     }
 
+    /// The Secret names the environment supplies (`<NAME>` or
+    /// `<NAME>_FILE`), never their values.
+    pub fn env_secret_names(&self) -> Vec<String> {
+        let mut found: Vec<String> = self
+            .env
+            .keys()
+            .map(|k| k.strip_suffix("_FILE").unwrap_or(k))
+            .filter(|k| names::is_secret_name(k))
+            .map(str::to_owned)
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
     pub fn status(&self, name: &str) -> SecretStatus {
         match self.env_value(name) {
             Some(Some(_)) => SecretStatus {

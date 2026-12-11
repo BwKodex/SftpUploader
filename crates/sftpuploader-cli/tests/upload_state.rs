@@ -49,7 +49,10 @@ fn fixture() -> Fixture {
 
 fn sftpuploader(args: &[&str], paths: &[(&str, &Path)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sftpuploader"));
-    command.args(args);
+    let logs = tempfile::tempdir().unwrap();
+    command
+        .args(args)
+        .env("SFTPUPLOADER_LOGGING__DIRECTORY", logs.path());
     for (flag, path) in paths {
         command.arg(flag).arg(path);
     }

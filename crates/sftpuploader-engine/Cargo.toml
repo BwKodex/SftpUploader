@@ -21,7 +21,7 @@ sftpuploader-core.workspace = true
 serde.workspace = true
 sha2.workspace = true
 hex.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 uuid.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["io", "io-util"] }
@@ -45,6 +45,10 @@ hkdf.workspace = true
 getrandom.workspace = true
 whoami.workspace = true
 specta = { workspace = true, optional = true, features = ["uuid1", "time03"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-log.workspace = true
+regex.workspace = true
 
 # Machine ID without a subprocess: IOKit's IOPlatformUUID (via gethostuuid) on
 # macOS, the registry MachineGuid on Windows. Linux reads files directly.

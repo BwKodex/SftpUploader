@@ -13,6 +13,7 @@ use std::sync::Arc;
 use sftpuploader_cli::dry_run::{DryRunOptions, SourceArg};
 use sftpuploader_core::config::{ConfigInputs, FlagSetting};
 use sftpuploader_engine::clock::SystemClock;
+use sftpuploader_engine::logging::{self, LogSetup, Redactor, Surface};
 use sftpuploader_engine::secrets::LayeredSecrets;
 use sftpuploader_engine::sftp::SftpRemote;
 use sftpuploader_engine::source::DefaultSourceFactory;
@@ -27,7 +28,8 @@ const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
                      [--source <name>[=<path>]]... \
                      [--config <path>] [--data-dir <path>] [--log-level <level>]\n       \
                      sftpuploader print-scheduler-sample <systemd|cron|launchd|task-scheduler|wrapper>\n       \
-                     sftpuploader restore --from <dir> --to <dir> [--dry-run]";
+                     sftpuploader restore --from <dir> --to <dir> [--dry-run]\n       \
+                     sftpuploader diagnostics --out <file> [--config <path>] [--data-dir <path>]";
 
 /// The flags the walking skeleton understands (the CLI ticket replaces this).
 #[derive(Default)]
@@ -118,6 +120,17 @@ impl Args {
 }
 
 fn main() -> ExitCode {
+    // Before any thread starts: the local offset is unreadable afterwards.
+    logging::capture_local_offset();
+    logging::install_panic_hook(logging::panic_masker(&|name| std::env::var(name).ok()));
+    let code = sftpuploader_cli::run_guarded(run);
+    if code == sftpuploader_core::run::ExitCode::Internal.code() {
+        eprintln!("sftpuploader: internal error (exit 70); details are in the log");
+    }
+    ExitCode::from(code)
+}
+
+fn run() -> u8 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args
         .iter()
@@ -127,39 +140,47 @@ fn main() -> ExitCode {
     {
         ["--version"] => {
             println!("{}", sftpuploader_core::TOOL_VERSION);
-            return ExitCode::SUCCESS;
+            return 0;
         }
         [] | ["--help"] => {
             println!("{USAGE}");
-            return ExitCode::SUCCESS;
+            return 0;
         }
         ["print-scheduler-sample", ..] => {
-            return ExitCode::from(sftpuploader_cli::scheduler_samples::print_scheduler_sample(
+            return sftpuploader_cli::scheduler_samples::print_scheduler_sample(
                 &args[1..],
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
-            ));
+            );
+        }
+        ["diagnostics", ..] => {
+            return sftpuploader_cli::diagnostics::diagnostics_command(
+                &args[1..],
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            );
         }
         ["restore", ..] => {
-            return ExitCode::from(sftpuploader_cli::restore::restore_command(
+            return sftpuploader_cli::restore::restore_command(
                 &args[1..],
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
-            ));
+            );
         }
         _ => {}
     }
     if args.iter().any(|a| a == "--retry-failed") && args.iter().any(|a| a == "--dry-run") {
         eprintln!("sftpuploader: --retry-failed cannot be combined with --dry-run");
-        return ExitCode::from(EXIT_CONFIG);
+        return EXIT_CONFIG;
     }
     let Some(parsed) = parse(&args) else {
         eprintln!("sftpuploader: unsupported arguments: {}", args.join(" "));
         eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_CONFIG);
+        return EXIT_CONFIG;
     };
     let inputs = parsed.config_inputs();
     if parsed.tui {
+        tui_logging(&inputs);
         // The terminal UI owns the terminal: nothing goes to stdout.
         let code = sftpuploader_cli::tui::run_tui(
             inputs,
@@ -167,13 +188,13 @@ fn main() -> ExitCode {
             sftpuploader_cli::tui::PageId::Upload,
             &mut std::io::stderr(),
         );
-        return ExitCode::from(code);
+        return code;
     }
     if let Some(code) = secrets_action(&parsed, &inputs) {
-        return ExitCode::from(code);
+        return code;
     }
     let (stdout, stderr) = (&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
-    let code = if parsed.list_runs {
+    if parsed.list_runs {
         sftpuploader_cli::list_runs_with(&inputs, stdout, stderr)
     } else if parsed.init_data_dir {
         sftpuploader_cli::init_data_dir(&inputs, stdout, stderr)
@@ -206,8 +227,7 @@ fn main() -> ExitCode {
         sftpuploader_cli::validate_config(&inputs, stdout)
     } else {
         sftpuploader_cli::run_headless_shared(&inputs, &parsed.sources, deps(), stdout, stderr)
-    };
-    ExitCode::from(code)
+    }
 }
 
 fn deps() -> EngineDeps {
@@ -242,4 +262,20 @@ fn secrets_action(parsed: &Args, inputs: &ConfigInputs) -> Option<u8> {
     } else {
         return None;
     })
+}
+
+/// The terminal UI logs to its file only (never stdout or stderr); its pane
+/// shows the Run events itself. A broken configuration leaves the defaults.
+fn tui_logging(inputs: &ConfigInputs) {
+    let loaded = sftpuploader_core::config::load(inputs);
+    let default = sftpuploader_core::config::Config::default();
+    let config = loaded.config().unwrap_or(&default);
+    let env = |name: &str| std::env::var(name).ok();
+    let redactor = Redactor::for_secrets(&LayeredSecrets::from_process().0, loaded.config());
+    let setup = LogSetup::from_config(Surface::Tui, config, &env)
+        .redactor(redactor)
+        .no_pane();
+    if let Ok(logging) = setup.build() {
+        let _ = logging.install_global();
+    }
 }

@@ -39,6 +39,7 @@ fn a_headless_run_uploads_to_the_server_and_exits_0() {
         .arg("--data-dir")
         .arg(&data_dir)
         .env("SFTPUPLOADER_SFTP_PASSWORD", PASSWORD)
+        .env("SFTPUPLOADER_LOGGING__DIRECTORY", dir.path().join("logs"))
         .output()
         .expect("binary runs");
 

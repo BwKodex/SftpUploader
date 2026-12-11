@@ -165,6 +165,8 @@ impl Tui {
         let was_running = self.ctx.runner.is_running();
         let events = self.ctx.runner.drain();
         for event in &events {
+            // The file log (installed by the binary); the pane is `ctx.log`.
+            sftpuploader_engine::logging::log_run_event(event);
             self.ctx.log.record(event);
             for page in &mut self.pages {
                 page.on_run_event(event, &self.ctx);

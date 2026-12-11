@@ -44,6 +44,8 @@ pub struct Masker {
     literals: Vec<(String, String)>,
     /// Ordered patterns and their tokens.
     patterns: Vec<(Regex, String)>,
+    /// Leave digit runs alone (step 5 off).
+    keep_digits: bool,
 }
 
 impl Masker {
@@ -85,6 +87,21 @@ impl Masker {
         } else {
             Err(ConfigError(problems.join("\n")))
         }
+    }
+
+    /// Leaves digit runs as they are (backtraces keep their line numbers).
+    pub fn keep_digits(mut self) -> Self {
+        self.keep_digits = true;
+        self
+    }
+
+    /// Adds `other`'s captures, literals and patterns after this one's (one
+    /// masker for the text of several Sources).
+    pub fn and(mut self, other: Masker) -> Self {
+        self.captures.extend(other.captures);
+        self.literals.extend(other.literals);
+        self.patterns.extend(other.patterns);
+        self
     }
 
     /// Masks every value of the named capture `name` of `regex` as `token`.
@@ -157,7 +174,7 @@ impl Masker {
                 cover.add(m.start(), m.end(), token);
             }
         }
-        cover.render(text)
+        cover.render(text, !self.keep_digits)
     }
 }
 
@@ -214,15 +231,22 @@ impl Cover {
     }
 
     /// The text with every span replaced and digit runs masked elsewhere.
-    fn render(&self, text: &str) -> String {
+    fn render(&self, text: &str, digits: bool) -> String {
+        let plain = |part: &str, out: &mut String| {
+            if digits {
+                mask_digits(part, out);
+            } else {
+                out.push_str(part);
+            }
+        };
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
         for (s, e, token) in &self.spans {
-            mask_digits(&text[at..*s], &mut out);
+            plain(&text[at..*s], &mut out);
             out.push_str(token);
             at = *e;
         }
-        mask_digits(&text[at..], &mut out);
+        plain(&text[at..], &mut out);
         out
     }
 }
