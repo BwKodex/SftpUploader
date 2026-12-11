@@ -19,6 +19,11 @@ const CONFIG: &str = r#"
 host = "sftp.example.invalid"
 remote_root = "/upload"
 
+# One transfer at a time, so each snapshot's single transfer is the file
+# under test (parallel transfers: tests/parallel_uploads.rs).
+[upload]
+max_parallel_uploads = 1
+
 [[source]]
 name = "alpha"
 "#;

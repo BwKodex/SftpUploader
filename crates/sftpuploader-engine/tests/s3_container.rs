@@ -79,8 +79,9 @@ fn problems(events: &[RunEvent]) -> Vec<String> {
         .collect()
 }
 
+/// By path: parallel uploads finish in any order.
 fn final_outcomes(events: &[RunEvent]) -> Vec<(String, FileOutcome)> {
-    events
+    let mut outcomes: Vec<(String, FileOutcome)> = events
         .iter()
         .filter_map(|e| match e {
             RunEvent::FileOutcome { path, outcome, .. } if outcome.is_final() => {
@@ -88,7 +89,9 @@ fn final_outcomes(events: &[RunEvent]) -> Vec<(String, FileOutcome)> {
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    outcomes.sort_by(|a, b| a.0.cmp(&b.0));
+    outcomes
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -494,7 +494,7 @@ impl Run {
         let mut session = self.connect().await?;
         self.report_key_exchange(session.as_ref());
         self.clean_leftovers(session.as_mut()).await;
-        let mut workers = Workers::new(session, 1);
+        let mut workers = Workers::new(session, self.config.upload.max_parallel_uploads);
 
         for (config, source) in sources {
             self.check_cancelled()?;
