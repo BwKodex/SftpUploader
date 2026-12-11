@@ -1,12 +1,14 @@
 //! The Run itself: connect, scan, upload as-is, write the Manifest.
 //!
 //! Deliberately simple for now: one session, files one at a time, no Upload
-//! State (every file is uploaded), no Archives, no verification. Later
+//! State (every file is uploaded), legacy Archives only (`archive.rules`),
+//! no verification. Later
 //! tickets add those behind the same `RunHandle` contract.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use sftpuploader_core::archive::{LegacyRules, NameContext, Plan, PlanFile, PlannedArchive};
 use sftpuploader_core::config::{Config, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
     ManifestHeader, ManifestNode, Problem, RunKind, compare_paths, write_manifest,
@@ -16,6 +18,7 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::archives::{self, BuiltArchive, Staging};
 use crate::hashing::HashingReader;
 use crate::meter::Meter;
 use crate::remote::{AckedBytes, RemoteError, RemoteSession};
@@ -49,6 +52,7 @@ struct Run {
     cancel: CancellationToken,
     totals: Totals,
     tool_file_failed: bool,
+    rules: LegacyRules,
 }
 
 pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) -> RunResult {
@@ -64,6 +68,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         cancel: ctx.cancel,
         totals: Totals::default(),
         tool_file_failed: false,
+        rules: LegacyRules::default(),
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -134,6 +139,10 @@ impl Run {
         };
 
         // Configuration problems surface before anything connects.
+        self.rules = LegacyRules::compile(&self.config.archive.rules).map_err(|e| {
+            self.warn(None, e.to_string());
+            Stop::Exit(ExitCode::ConfigError)
+        })?;
         let selected = self.selected_sources(selection)?;
         let mut sources = Vec::new();
         for config in selected {
@@ -213,37 +222,87 @@ impl Run {
             files: files.len() as u64,
             bytes,
         });
-        self.meter.add_planned(files.len() as u64, bytes);
+
+        self.phase(Phase::Planning, Some(name));
+        let plan = self.plan(name, &files);
+        let mut items: Vec<Item> = plan
+            .as_is
+            .iter()
+            .map(|&i| Item::File(&files[i]))
+            .chain(plan.archives.iter().map(Item::Archive))
+            .collect();
+        items.sort_by(|a, b| compare_paths(a.path(), b.path()));
+        // Archive sizes are known only once built; members' sizes stand in.
+        self.meter.add_planned(items.len() as u64, bytes);
 
         self.phase(Phase::Uploading, Some(name));
         let remote_dir = self.config.remote_path_of(config);
         let mut known_dirs = HashSet::new();
         let mut nodes = Vec::new();
         let mut failures = Vec::new();
-        for file in &files {
+        let mut staging: Option<Staging> = None;
+        for item in items {
             self.check_cancelled()?;
+            let path = item.path().to_owned();
+            let (staged, size) = match item {
+                Item::File(file) => (None, file.size),
+                Item::Archive(archive) => {
+                    match self
+                        .build_archive(name, source, &files, archive, &mut staging)
+                        .await?
+                    {
+                        Ok(built) => {
+                            let size = built.size;
+                            (Some(built), size)
+                        }
+                        Err(reason) => {
+                            self.fail_item(name, &path, reason, &item, &files, &mut failures);
+                            continue;
+                        }
+                    }
+                }
+            };
             self.emit(RunEvent::FileOutcome {
                 source: name.to_owned(),
-                path: file.relative_path.clone(),
+                path: path.clone(),
                 outcome: FileOutcome::Uploading,
                 reason: None,
                 bytes_sent: None,
                 upload_time: None,
             });
             let acked = Arc::new(AckedBytes::new());
-            let transfer = self
-                .meter
-                .begin(name, &file.relative_path, file.size, acked.clone());
+            let transfer = self.meter.begin(name, &path, size, acked.clone());
             let started = tokio::time::Instant::now();
-            let upload = upload_file(
-                session,
-                source,
-                file,
-                &remote_dir,
-                self.config.sftp.upload_strategy,
-                &mut known_dirs,
-                &acked,
-            );
+            let strategy = self.config.sftp.upload_strategy;
+            let upload = async {
+                match (&item, staged) {
+                    (Item::Archive(archive), Some(built)) => {
+                        upload_archive(
+                            session,
+                            archive,
+                            built,
+                            &remote_dir,
+                            strategy,
+                            &mut known_dirs,
+                            &acked,
+                        )
+                        .await
+                    }
+                    (Item::File(file), _) => {
+                        upload_file(
+                            session,
+                            source,
+                            file,
+                            &remote_dir,
+                            strategy,
+                            &mut known_dirs,
+                            &acked,
+                        )
+                        .await
+                    }
+                    (Item::Archive(_), None) => unreachable!("an Archive is built first"),
+                }
+            };
             let outcome = tokio::select! {
                 _ = self.cancel.cancelled() => {
                     self.meter.end(transfer, 0);
@@ -257,7 +316,7 @@ impl Run {
                     self.totals.succeeded += 1;
                     self.emit(RunEvent::FileOutcome {
                         source: name.to_owned(),
-                        path: file.relative_path.clone(),
+                        path,
                         outcome: FileOutcome::Succeeded,
                         reason: None,
                         bytes_sent: Some(node.size),
@@ -267,22 +326,12 @@ impl Run {
                 }
                 Err(reason) => {
                     self.meter.end(transfer, 0);
-                    self.totals.failed += 1;
-                    self.emit(RunEvent::FileOutcome {
-                        source: name.to_owned(),
-                        path: file.relative_path.clone(),
-                        outcome: FileOutcome::Failed,
-                        reason: Some(reason.clone()),
-                        bytes_sent: None,
-                        upload_time: None,
-                    });
-                    failures.push(Problem {
-                        path: file.relative_path.clone(),
-                        reason,
-                    });
+                    self.fail_item(name, &path, reason, &item, &files, &mut failures);
                 }
             }
         }
+        drop(staging);
+        failures.sort_by(|a: &Problem, b: &Problem| compare_paths(&a.path, &b.path));
 
         self.check_cancelled()?;
         self.phase(Phase::Manifest, Some(name));
@@ -297,6 +346,103 @@ impl Run {
         )
         .await;
         Ok(())
+    }
+
+    /// Plans the Source's files with the legacy `archive.rules`.
+    fn plan(&self, source: &str, files: &[SourceFile]) -> Plan {
+        if self.rules.is_empty() {
+            return Plan {
+                as_is: (0..files.len()).collect(),
+                archives: Vec::new(),
+            };
+        }
+        let plan_files: Vec<PlanFile> = files
+            .iter()
+            .map(|f| PlanFile {
+                path: f.relative_path.clone(),
+                size: f.size,
+            })
+            .collect();
+        let names = NameContext {
+            source: source.to_owned(),
+            date: self.started_at.to_offset(time::UtcOffset::UTC).date(),
+        };
+        self.rules.plan(&plan_files, &names)
+    }
+
+    /// Builds one Archive in the Staging Folder. The inner result is the
+    /// Archive's own outcome; the outer one stops the Run (cancel).
+    async fn build_archive(
+        &self,
+        source_name: &str,
+        source: &dyn Source,
+        files: &[SourceFile],
+        archive: &PlannedArchive,
+        staging: &mut Option<Staging>,
+    ) -> Result<Result<BuiltArchive, String>, Stop> {
+        if let Some(reason) = &archive.collision {
+            return Ok(Err(reason.clone()));
+        }
+        self.emit(RunEvent::FileOutcome {
+            source: source_name.to_owned(),
+            path: archive.path.clone(),
+            outcome: FileOutcome::Hashing,
+            reason: None,
+            bytes_sent: None,
+            upload_time: None,
+        });
+        if staging.is_none() {
+            match Staging::create(self.config.archive.staging_path.as_deref(), self.run_id) {
+                Ok(created) => *staging = Some(created),
+                Err(e) => return Ok(Err(format!("cannot create the Staging Folder: {e}"))),
+            }
+        }
+        let staging = staging.as_mut().expect("created above");
+        let built = tokio::select! {
+            _ = self.cancel.cancelled() => return Err(Stop::Exit(ExitCode::Cancelled)),
+            built = archives::build(staging, source, files, archive) => built,
+        };
+        if let Ok(built) = &built {
+            self.emit(RunEvent::ArchiveBuilt {
+                source: source_name.to_owned(),
+                path: archive.path.clone(),
+                members: built.members.len() as u64,
+                bytes: built.size,
+            });
+        }
+        Ok(built)
+    }
+
+    /// Records a failed file or Archive; an Archive's members are each
+    /// listed in the Manifest's failures.
+    fn fail_item(
+        &mut self,
+        source: &str,
+        path: &str,
+        reason: String,
+        item: &Item,
+        files: &[SourceFile],
+        failures: &mut Vec<Problem>,
+    ) {
+        self.totals.failed += 1;
+        self.emit(RunEvent::FileOutcome {
+            source: source.to_owned(),
+            path: path.to_owned(),
+            outcome: FileOutcome::Failed,
+            reason: Some(reason.clone()),
+            bytes_sent: None,
+            upload_time: None,
+        });
+        match item {
+            Item::File(_) => failures.push(Problem {
+                path: path.to_owned(),
+                reason,
+            }),
+            Item::Archive(archive) => failures.extend(archive.members.iter().map(|m| Problem {
+                path: files[m.index].relative_path.clone(),
+                reason: format!("Archive {path}: {reason}"),
+            })),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -357,6 +503,66 @@ impl Run {
     }
 }
 
+/// One object to upload: a file as-is or an Archive.
+enum Item<'a> {
+    File(&'a SourceFile),
+    Archive(&'a PlannedArchive),
+}
+
+impl Item<'_> {
+    fn path(&self) -> &str {
+        match self {
+            Item::File(file) => &file.relative_path,
+            Item::Archive(archive) => &archive.path,
+        }
+    }
+}
+
+/// Uploads a built Archive from the Staging Folder (the staged file is
+/// deleted afterwards either way). Returns its Manifest node.
+async fn upload_archive(
+    session: &mut dyn RemoteSession,
+    archive: &PlannedArchive,
+    built: BuiltArchive,
+    remote_dir: &str,
+    strategy: UploadStrategy,
+    known_dirs: &mut HashSet<String>,
+    acked: &AckedBytes,
+) -> Result<ManifestNode, String> {
+    let target = join_remote(remote_dir, &archive.path);
+    let parent = parent_of(&target);
+    ensure_dir(session, known_dirs, parent)
+        .await
+        .map_err(|e| format!("cannot create {parent}: {e}"))?;
+    let mut staged = tokio::fs::File::open(built.file.path())
+        .await
+        .map_err(|e| format!("cannot read the staged Archive: {e}"))?;
+    let uploaded = put(session, &target, &mut staged, strategy, acked).await;
+    // Close the handle now, so the staged file can be deleted (Windows).
+    drop(staged.into_std().await);
+    uploaded.map_err(|e| format!("upload failed: {e}"))?;
+    let mut node = ManifestNode::archive(
+        archive.path.clone(),
+        built.size,
+        built.sha256,
+        built.members,
+    )
+    .with_rule(archive.rule.clone());
+    if let Some(base) = &archive.entry_base {
+        node = node.with_entry_base(base.clone());
+    }
+    node.direct_upload = strategy == UploadStrategy::Direct;
+    Ok(node)
+}
+
+/// The parent directory of an absolute remote path.
+fn parent_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &path[..i],
+    }
+}
+
 /// Creates `dir` on the server once per Run.
 async fn ensure_dir(
     session: &mut dyn RemoteSession,
@@ -400,11 +606,8 @@ async fn upload_file(
     acked: &AckedBytes,
 ) -> Result<ManifestNode, String> {
     let target = join_remote(remote_dir, &file.relative_path);
-    let parent = match target.rfind('/') {
-        Some(0) | None => "/".to_owned(),
-        Some(i) => target[..i].to_owned(),
-    };
-    ensure_dir(session, known_dirs, &parent)
+    let parent = parent_of(&target);
+    ensure_dir(session, known_dirs, parent)
         .await
         .map_err(|e| format!("cannot create {parent}: {e}"))?;
     let reader = source

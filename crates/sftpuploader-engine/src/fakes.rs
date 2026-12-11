@@ -254,6 +254,7 @@ pub const FAKE_MODIFIED: OffsetDateTime = datetime!(2026-01-01 00:00:00 UTC);
 struct SourceState {
     files: BTreeMap<String, (Vec<u8>, OffsetDateTime)>,
     unreadable: HashMap<String, String>,
+    changes_on_read: HashMap<String, Vec<u8>>,
     list_error: Option<String>,
 }
 
@@ -294,6 +295,15 @@ impl FakeSource {
         lock(&self.state)
             .unreadable
             .insert(path.to_string(), reason.to_string());
+        self
+    }
+
+    /// The file changes to `bytes` the moment it is opened (after it was
+    /// listed), as if written to while the Run reads it.
+    pub fn changes_on_read(self, path: &str, bytes: &[u8]) -> Self {
+        lock(&self.state)
+            .changes_on_read
+            .insert(path.to_string(), bytes.to_vec());
         self
     }
 
@@ -338,9 +348,14 @@ impl Source for FakeSource {
         &self,
         relative_path: &str,
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, SourceError> {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         if let Some(reason) = state.unreadable.get(relative_path) {
             return Err(SourceError::new(reason.clone()));
+        }
+        if let Some(bytes) = state.changes_on_read.remove(relative_path)
+            && let Some(file) = state.files.get_mut(relative_path)
+        {
+            file.0 = bytes;
         }
         let (bytes, _) = state
             .files

@@ -171,6 +171,15 @@ pub enum RunEvent {
         bytes_sent: Option<u64>,
         upload_time: Option<Duration>,
     },
+    /// An Archive was built in the Staging Folder and is about to upload.
+    #[serde(rename_all = "camelCase")]
+    ArchiveBuilt {
+        source: String,
+        /// Source-relative path of the Archive.
+        path: String,
+        members: u64,
+        bytes: u64,
+    },
     /// A Tool file (the Manifest, the Flat Manifest) changed outcome.
     #[serde(rename_all = "camelCase")]
     ToolFile {

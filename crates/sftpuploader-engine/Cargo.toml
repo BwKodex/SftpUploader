@@ -31,6 +31,7 @@ gethostname.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
