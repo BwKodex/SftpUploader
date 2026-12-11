@@ -2,7 +2,7 @@
 //!
 //! [`LayeredSecrets`] is the production provider: environment variables
 //! first (and their `<NAME>_FILE` variants), then the per-account
-//! [`SecretStore`]. [`crate::fakes::FakeSecrets`] is for tests.
+//! [`SecretStore`]. `fakes::FakeSecrets` is for tests.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

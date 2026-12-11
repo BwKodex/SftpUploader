@@ -37,6 +37,7 @@ toml.workspace = true
 gethostname.workspace = true
 
 [dev-dependencies]
+sftpuploader-engine = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 rusqlite.workspace = true
 insta.workspace = true

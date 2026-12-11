@@ -15,6 +15,9 @@ container-tests = ["sftpuploader-core/container-tests"]
 scale-tests = ["sftpuploader-core/scale-tests"]
 # Derive `specta::Type` on the types the GUI receives (src-tauri only).
 specta = ["dep:specta", "sftpuploader-core/specta"]
+# The in-memory fakes of the four seams (`fakes`), for the tests of this
+# crate and of the crates above it. Never in a release build.
+test-support = []
 
 [dependencies]
 sftpuploader-core.workspace = true
@@ -60,6 +63,8 @@ machine-uid.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+# This crate's own integration tests use the fakes.
+sftpuploader-engine = { path = ".", features = ["test-support"] }
 serde_json.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true

@@ -1,7 +1,7 @@
 //! The `Source` seam: where a Source's files are read from.
 //!
 //! Adapters: [`DirectorySource`] here, [`crate::s3::S3Source`], and
-//! [`crate::fakes::FakeSource`]. A [`SourceFactory`] turns one configured
+//! `fakes::FakeSource`. A [`SourceFactory`] turns one configured
 //! `[[source]]` into a [`Source`]; the engine asks it once per Run and Source.
 
 use std::path::{Path, PathBuf};

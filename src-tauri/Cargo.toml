@@ -37,6 +37,7 @@ specta = { workspace = true, features = ["uuid1", "serde_json1"] }
 specta-typescript = "=0.0.16"
 
 [dev-dependencies]
+sftpuploader-engine = { workspace = true, features = ["specta", "test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
