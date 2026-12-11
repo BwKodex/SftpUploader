@@ -17,8 +17,10 @@ mod run;
 pub mod s3;
 pub mod secrets;
 pub mod sftp;
+mod sftp_keys;
 pub mod source;
 pub mod state;
+mod verify;
 
 pub use run::{
     ActiveTransfer, Engine, EngineDeps, Phase, ProgressSnapshot, ProgressWatch, RunEvent,
