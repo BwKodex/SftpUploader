@@ -33,7 +33,7 @@ export const plan: C.PlanSummary = {
     { code: "defaultRouted", shape: "misc/#.dat", message: "152 files matched no rule and were routed by default" } ],
 };
 
-const lock = (key: string, value: unknown, layer: C.Layer, locked = false, why?: string): C.SettingView => ({ key, value, layer, locked, lockedReason: why });
+const lock = (key: string, value: unknown, layer: C.Layer, locked = false, why?: string): C.SettingView => ({ key, value, layer, locked, lockedReason: why, machineValue: layer === "machine" ? value : undefined });
 
 let store: Store = {
   theme: "dark",
@@ -47,16 +47,16 @@ let store: Store = {
   config: {
     schemaVersion: 1, machineConfigPath: "/var/lib/sftpuploader/config.toml", machineConfigWritable: false, userOverridesPath: "~/.config/sftpuploader/overrides.toml",
     settings: [
-      lock("sftp.key_exchange", "prefer", "machine", true, "Machine Config is read-only for this account"),
-      lock("upload.concurrency", 4, "default"), lock("upload.verification", "size", "machine", true, "Machine Config is read-only for this account"),
+      lock("sftp.key_exchange", "prefer", "machine"),
+      lock("upload.concurrency", 4, "default"), lock("upload.verification", "size", "machine"),
       lock("retry.max_attempts", 5, "env", true, "Set by SFTPUPLOADER_RETRY_MAX_ATTEMPTS"),
       lock("scan.min_file_age_seconds", 60, "default"), lock("report.format", "csv", "user"),
       lock("ui.theme", "system", "user"), lock("logging.level", "info", "user") ],
     sources: [
-      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml" },
-      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml" },
-      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null } ],
-    destination: [ lock("sftp.host", "sftp.example.org", "machine", true), lock("sftp.port", 22, "machine", true), lock("sftp.user", "uploader", "machine", true), lock("sftp.auth", "password", "machine", true) ],
+      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [] },
+      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml", overriddenFields: [] },
+      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null, overriddenFields: [] } ],
+    destination: [ lock("sftp.host", "sftp.example.org", "machine"), lock("sftp.port", 22, "machine"), lock("sftp.user", "uploader", "machine"), lock("sftp.auth", "password", "machine") ],
   },
   secrets: [ { name: "SFTP_PASSWORD", set: true, viaEnv: false }, { name: "SFTP_KEY_PASSPHRASE", set: false, viaEnv: false } ],
   problems: [ { severity: "warning", keyPath: "source[2].profile", message: "No packaging profile: every file is uploaded as-is", suggestion: "Fine if intended (policy = upload)" } ],
@@ -128,7 +128,13 @@ export const mock = {
   setTheme(t: Theme) { store.theme = t; emit(); },
   dismiss() { if (store.run?.outcome) { store.run = null; emit(); } },
   setSecret(name: string, set: boolean) { store.secrets = store.secrets.map((s) => (s.name === name ? { ...s, set } : s)); emit(); },
-  saveSettings(draft: Record<string, unknown>) { store.config = { ...store.config, settings: store.config.settings.map((s) => (!s.locked && s.key in draft ? { ...s, value: draft[s.key], layer: "user" } : s)) }; emit(); },
+  saveSettings(draft: Record<string, unknown>) {
+    const ap = (s: C.SettingView) => (!s.locked && s.key in draft ? { ...s, value: draft[s.key], layer: "user" as C.Layer } : s);
+    store.config = { ...store.config, settings: store.config.settings.map(ap), destination: store.config.destination.map(ap),
+      sources: store.config.sources.map((s) => { const f = ["directory", "remotePath"].filter((k) => `source.${s.name}.${k}` in draft); const o = { ...s, overriddenFields: [...new Set([...s.overriddenFields, ...f])] }; f.forEach((k) => ((o as unknown as Record<string, unknown>)[k] = draft[`source.${s.name}.${k}`])); return o; }) }; emit(); },
+  revert(key: string) {
+    const rv = (s: C.SettingView) => (s.key === key && s.machineValue !== undefined ? { ...s, value: s.machineValue, layer: "machine" as C.Layer } : s);
+    store.config = { ...store.config, destination: store.config.destination.map(rv), settings: store.config.settings.map(rv) }; emit(); },
   setSetting(key: string, value: unknown) { store.config = { ...store.config, settings: store.config.settings.map((s) => (s.key === key && !s.locked ? { ...s, value, layer: "user" } : s)) }; emit(); },
   files(runId: string): C.FileRow[] { void runId; return [
     { source: "scanner-b", path: "0042/IMG_77.tif", status: "failed", bytes: 11 * MiB, error: "timeout after 5 attempts" },

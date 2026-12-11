@@ -121,11 +121,14 @@ export function SettingsPanel() {
     <div>
       <div className="row savebar"><h2 style={{ margin: 0 }}>Settings</h2><div className="grow" />{dirty && <span className="muted">{Object.keys(draft).length} unsaved change(s)</span>}
         <button disabled={!dirty} onClick={() => setDraft({})}>Discard</button><button className="primary" disabled={!dirty} onClick={() => { mock.saveSettings(draft); setDraft({}); }}>Save</button></div>
-      <div className="note">Machine Config <span className="mono">{cfg.machineConfigPath}</span> is <b>{cfg.machineConfigWritable ? "writable" : "read-only for this account"}</b>. Overrides saved to <span className="mono">{cfg.userOverridesPath}</span>.</div>
-      <h3>Destination <Badge>Machine Config</Badge></h3>
-      <div className="grid">{cfg.destination.map((d) => <Setting key={d.key} s={d} />)}</div>
-      <h3>Sources <Badge>Machine Config</Badge></h3>
-      <table><tbody>{cfg.sources.map((s) => (<tr key={s.name}><td><b>{s.name}</b></td><td className="mono">{s.directory}</td><td className="mono">→ {s.remotePath}</td><td><Badge>{s.policy}</Badge></td><td className="muted">{s.profile ?? "no profile"}</td><td>🔒</td></tr>))}</tbody></table>
+      <div className="note">Machine Config <span className="mono">{cfg.machineConfigPath}</span> is <b>{cfg.machineConfigWritable ? "writable" : "read-only for this account"}</b>.{!cfg.machineConfigWritable && <> Changes to Destination and Sources are saved as <b>your overrides</b> in <span className="mono">{cfg.userOverridesPath}</span>; they apply only to you and can be reverted.</>}</div>
+      <h3>Destination <Badge>Machine Config · editable</Badge></h3>
+      <div className="grid">{cfg.destination.map((d) => <Setting key={d.key} s={d} editable draft={draft} setDraft={setDraft} />)}</div>
+      <h3>Sources <Badge>Machine Config · editable</Badge></h3>
+      <table><tbody>{cfg.sources.map((s) => { const f = (k: "directory" | "remotePath") => `source.${s.name}.${k}`; return (<tr key={s.name}><td><b>{s.name}</b></td>
+        <td><input className="mono" value={String(f("directory") in draft ? draft[f("directory")] : s.directory)} onChange={(e) => setDraft({ ...draft, [f("directory")]: e.target.value })} /></td>
+        <td><input className="mono" value={String(f("remotePath") in draft ? draft[f("remotePath")] : s.remotePath)} onChange={(e) => setDraft({ ...draft, [f("remotePath")]: e.target.value })} /></td>
+        <td><Badge>{s.policy}</Badge></td><td>{s.overriddenFields.length > 0 && <Badge kind="warn">your override</Badge>}</td></tr>); })}</tbody></table>
       <h3>Your settings</h3>
       <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable draft={draft} setDraft={setDraft} />)}</div>
       <h3>Secrets <Badge>names only — values never shown</Badge></h3>
@@ -141,7 +144,7 @@ export function SettingsPanel() {
 function Setting({ s, editable, draft, setDraft }: { s: C.SettingView; editable?: boolean; draft?: Record<string, unknown>; setDraft?: (d: Record<string, unknown>) => void }) {
   return (<><label className="mono">{s.key}</label>
     <span>{editable && !s.locked && draft && setDraft ? <input value={String(s.key in draft ? draft[s.key] : s.value)} onChange={(e) => setDraft({ ...draft, [s.key]: e.target.value })} /> : <input value={String(s.value)} disabled />}</span>
-    <span className="muted">{s.locked ? `🔒 ${s.lockedReason}` : s.layer}</span></>);
+    <span className="muted">{s.locked ? `🔒 ${s.lockedReason}` : s.layer === "user" && s.machineValue !== undefined ? <><Badge kind="warn">your override</Badge> machine: {String(s.machineValue)} <a onClick={() => mock.revert(s.key)}>revert</a></> : s.layer}</span></>);
 }
 
 export function RestorePanel() {

@@ -69,13 +69,15 @@ export interface PlanSummary {
 
 // ---------- Config (Machine Config + User Overrides, layered) ----------
 export type Layer = "default" | "machine" | "user" | "env" | "flag";
-export interface SettingView { key: string; value: unknown; layer: Layer; locked: boolean; lockedReason?: string }
+// locked = only env/flag-supplied values. A Machine Config value is NOT locked when the account cannot write the file:
+// saving it stores a per-user override (layer "user") that shadows machineValue; revert = drop the override.
+export interface SettingView { key: string; value: unknown; layer: Layer; locked: boolean; lockedReason?: string; machineValue?: unknown }
 export interface ConfigView {
   schemaVersion: number; machineConfigPath: string; machineConfigWritable: boolean; userOverridesPath: string;
   settings: SettingView[];                 // flat, key = TOML path e.g. "upload.concurrency"
   sources: SourceView[]; destination: SettingView[];
 }
-export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null }
+export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null; overriddenFields: string[] }
 export interface Problem { severity: "error" | "warning"; keyPath: string; message: string; suggestion?: string }
 export interface ValidationReport { ok: boolean; problems: Problem[] }
 
@@ -107,8 +109,9 @@ export interface Commands {
   // config
   get_config(): Promise<ConfigView>;
   validate_config(): Promise<ValidationReport>;
-  save_user_overrides(patch: Record<string, unknown>) /* one Save button sends the whole diff; backend validates the merged result before writing */: Promise<ValidationReport>;
-  save_machine_config(patch: Record<string, unknown>): Promise<ValidationReport>; // Err(locked) if not writable
+  // Sources and Destination too: `target` "auto" writes Machine Config when the account can, otherwise the user's overrides file
+  save_config(patch: Record<string, unknown>, target: "auto"): Promise<ValidationReport & { writtenTo: "machine" | "user" }>;
+  revert_override(key: string): Promise<void>;
   // secrets (names only ever leave the backend)
   list_secrets(): Promise<{ name: string; set: boolean; viaEnv: boolean }[]>;
   set_secret(name: string, value: string): Promise<void>;
