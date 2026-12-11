@@ -1,0 +1,112 @@
+// PROTOTYPE - the proposed Tauri IPC contract. In the real app these types are
+// generated from Rust (tauri-specta); here they are hand-written to react to.
+//
+// Shape of the contract:
+//   Commands  = request/response (invoke)
+//   Channels  = per-run streams handed to start_run: `events` (lossless, coarse)
+//               and `progress` (lossy snapshot ~4 Hz, latest-wins)
+//   No global push events except `run-state-changed` (so a reloaded window can re-attach).
+
+export type RunId = string;
+export type SourceName = string;
+
+// ---------- Run lifecycle ----------
+export type RunMode = "upload" | "dryRun";
+export interface RunRequest {
+  mode: RunMode;
+  sources: SourceName[] | "all";
+  sourcePathOverrides?: Record<SourceName, string>; // Dry Run only
+  strict?: boolean;                                   // Dry Run: warnings fail
+}
+export type RunOutcome = "ok" | "someFailed" | "cancelled" | "connectFailed" | "lockHeld" | "configError";
+export const EXIT_CODE: Record<RunOutcome, number> = { ok: 0, someFailed: 1, configError: 2, connectFailed: 3, lockHeld: 4, cancelled: 130 };
+
+export type Phase = "connecting" | "scanning" | "planning" | "uploading" | "verifying" | "manifest" | "finishing";
+
+// Lossless, coarse. Everything the History/Report needs; never one event per byte.
+export type RunEvent =
+  | { kind: "started"; runId: RunId; mode: RunMode; at: string }
+  | { kind: "hostKeyPrompt"; fingerprintSha256: string; fingerprintMd5: string; known: boolean }
+  | { kind: "kexNegotiated"; algorithm: string; postQuantum: boolean }
+  | { kind: "phase"; source: SourceName; phase: Phase }
+  | { kind: "scanned"; source: SourceName; files: number; bytes: number }
+  | { kind: "archiveBuilt"; source: SourceName; archive: string; members: number; bytes: number }
+  | { kind: "fileDone"; source: SourceName; path: string; status: "uploaded" | "skipped" | "failed" | "tooRecent"; bytes: number; error?: string }
+  | { kind: "warning"; code: string; message: string }
+  | { kind: "planReady"; summary: PlanSummary }          // Dry Run only
+  | { kind: "finished"; outcome: RunOutcome; totals: Totals };
+
+// Lossy, latest-wins. Drives the "uploading now" card and the run strip.
+export interface ProgressSnapshot {
+  runId: RunId;
+  phase: Phase;
+  source: SourceName | null;
+  filesDone: number; filesTotal: number;
+  bytesDone: number; bytesTotal: number;
+  bytesPerSec: number; etaSec: number | null;
+  failed: number;
+  active: { name: string; bytesDone: number; bytesTotal: number; inArchive?: string }[]; // up to concurrency
+}
+export interface Totals { uploaded: number; skipped: number; failed: number; tooRecent: number; bytes: number; durationSec: number }
+
+// ---------- History (local, from Upload State) ----------
+export interface RunSummary { runId: RunId; startedAt: string; mode: RunMode; outcome: RunOutcome | "abandoned"; totals: Totals; sources: SourceName[]; trigger: "gui" | "cli" | "scheduler" }
+export interface FileRow { source: SourceName; path: string; status: "uploaded" | "skipped" | "failed" | "tooRecent"; bytes: number; archive?: string; error?: string }
+export interface Page<T> { items: T[]; total: number; cursor: string | null }
+
+// ---------- Plan Summary (masked, exportable) ----------
+export interface PlanSummary {
+  planSummaryVersion: 1;
+  profile: { name: string; version: number; sha256: string } | null;
+  sources: { source: SourceName; policy: "upload" | "archive"; files: number; bytes: number;
+    shapes: { shape: string; files: number; bytes: number; route: "upload" | "keep" | "archive" | "ignore"; defaultRouted: boolean }[] }[];
+  warnings: { code: "largeFile" | "defaultRouted" | "tooRecent" | "other"; shape?: string; message: string }[];
+}
+
+// ---------- Config (Machine Config + User Overrides, layered) ----------
+export type Layer = "default" | "machine" | "user" | "env" | "flag";
+export interface SettingView { key: string; value: unknown; layer: Layer; locked: boolean; lockedReason?: string }
+export interface ConfigView {
+  schemaVersion: number; machineConfigPath: string; machineConfigWritable: boolean; userOverridesPath: string;
+  settings: SettingView[];                 // flat, key = TOML path e.g. "upload.concurrency"
+  sources: SourceView[]; destination: SettingView[];
+}
+export interface SourceView { name: SourceName; directory: string; remotePath: string; policy: "upload" | "archive"; profile: string | null }
+export interface Problem { severity: "error" | "warning"; keyPath: string; message: string; suggestion?: string }
+export interface ValidationReport { ok: boolean; problems: Problem[] }
+
+// ---------- Environment ----------
+export interface DataDirStatus { path: string; initialised: boolean; writable: boolean; lockHeldByOther: boolean; schemaVersion: number }
+export interface ConnectionTest { reachable: boolean; hostKeySha256: string; hostKeyKnown: boolean; kex: string; postQuantum: boolean; auth: "ok" | "failed" | "untested"; writeProbe: "ok" | "failed" | "skipped" }
+export interface RestoreRequest { from: string; to: string; dryRun: boolean }
+export interface RestoreResult { files: number; verified: number; wouldOverwriteDifferent: string[]; written: number }
+
+// ---------- The commands (all async, all `Result<T, AppError>` in Rust) ----------
+export interface AppError { code: "configError" | "lockHeld" | "dataDirMissing" | "locked" | "notFound" | "io"; message: string }
+export interface Channel<T> { onmessage: (m: T) => void }
+
+export interface Commands {
+  // run
+  start_run(req: RunRequest, events: Channel<RunEvent>, progress: Channel<ProgressSnapshot>): Promise<RunId>;
+  cancel_run(runId: RunId): Promise<void>;
+  confirm_host_key(runId: RunId, accept: boolean): Promise<void>;   // answers a hostKeyPrompt event
+  active_run(): Promise<{ runId: RunId; latest: ProgressSnapshot } | null>; // re-attach after window reload
+  // history
+  list_runs(cursor?: string): Promise<Page<RunSummary>>;
+  list_run_files(runId: RunId, filter: { status?: FileRow["status"]; text?: string }, cursor?: string): Promise<Page<FileRow>>;
+  export_plan_summary(runId: RunId, path: string): Promise<void>;
+  // config
+  get_config(): Promise<ConfigView>;
+  validate_config(): Promise<ValidationReport>;
+  save_user_overrides(patch: Record<string, unknown>): Promise<ValidationReport>;
+  save_machine_config(patch: Record<string, unknown>): Promise<ValidationReport>; // Err(locked) if not writable
+  // secrets (names only ever leave the backend)
+  list_secrets(): Promise<{ name: string; set: boolean; viaEnv: boolean }[]>;
+  set_secret(name: string, value: string): Promise<void>;
+  clear_secret(name: string): Promise<void>;
+  // environment / misc
+  data_dir_status(): Promise<DataDirStatus>;
+  test_connection(): Promise<ConnectionTest>;
+  restore(req: RestoreRequest, events: Channel<{ file: string; ok: boolean; note?: string }>): Promise<RestoreResult>;
+  about(): Promise<{ version: string; build: string; dataDir: string; logPath: string }>;
+}

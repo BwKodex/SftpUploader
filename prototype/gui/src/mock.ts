@@ -1,0 +1,115 @@
+// PROTOTYPE mock backend: in-memory, timers instead of an engine. Implements enough of Commands.
+import { useSyncExternalStore } from "react";
+import type * as C from "./contract";
+
+const MiB = 1024 * 1024;
+const SOURCES = ["scanner-a", "scanner-b", "exports"];
+
+export interface Store {
+  run: { id: string; mode: C.RunMode; log: string[]; progress: C.ProgressSnapshot | null; outcome: C.RunOutcome | null;
+    hostPrompt: C.RunEvent | null; plan: C.PlanSummary | null; warnings: string[] } | null;
+  history: C.RunSummary[];
+  config: C.ConfigView;
+  secrets: { name: string; set: boolean; viaEnv: boolean }[];
+  problems: C.Problem[];
+  dataDir: C.DataDirStatus;
+}
+
+export const plan: C.PlanSummary = {
+  planSummaryVersion: 1, profile: { name: "scanner-profile", version: 3, sha256: "9f2c…e1" },
+  sources: [
+    { source: "scanner-a", policy: "archive", files: 18432, bytes: 41_200 * MiB, shapes: [
+      { shape: "<group>/img_#.tif", files: 17900, bytes: 40_100 * MiB, route: "archive", defaultRouted: false },
+      { shape: "<group>/index.xml", files: 380, bytes: 12 * MiB, route: "keep", defaultRouted: false },
+      { shape: "misc/#.dat", files: 152, bytes: 1_088 * MiB, route: "upload", defaultRouted: true } ] },
+    { source: "exports", policy: "upload", files: 40, bytes: 900 * MiB, shapes: [
+      { shape: "report_#.csv", files: 39, bytes: 100 * MiB, route: "upload", defaultRouted: false },
+      { shape: "dump.bin", files: 1, bytes: 800 * MiB, route: "upload", defaultRouted: false } ] } ],
+  warnings: [
+    { code: "largeFile", shape: "dump.bin", message: "1 file ≥ 100 MiB (800 MiB) in a Source with policy upload" },
+    { code: "defaultRouted", shape: "misc/#.dat", message: "152 files matched no rule and were routed by default" } ],
+};
+
+const lock = (key: string, value: unknown, layer: C.Layer, locked = false, why?: string): C.SettingView => ({ key, value, layer, locked, lockedReason: why });
+
+let store: Store = {
+  run: null,
+  history: [
+    { runId: "r-0412", startedAt: "2026-12-10 02:00", mode: "upload", outcome: "ok", totals: { uploaded: 18612, skipped: 0, failed: 0, tooRecent: 12, bytes: 42_000 * MiB, durationSec: 2710 }, sources: SOURCES, trigger: "scheduler" },
+    { runId: "r-0411", startedAt: "2026-12-09 02:00", mode: "upload", outcome: "someFailed", totals: { uploaded: 9100, skipped: 3, failed: 4, tooRecent: 0, bytes: 18_000 * MiB, durationSec: 1500 }, sources: ["scanner-a"], trigger: "scheduler" },
+    { runId: "r-0410", startedAt: "2026-12-08 14:31", mode: "dryRun", outcome: "ok", totals: { uploaded: 0, skipped: 0, failed: 0, tooRecent: 0, bytes: 0, durationSec: 41 }, sources: SOURCES, trigger: "gui" },
+    { runId: "r-0409", startedAt: "2026-12-08 02:00", mode: "upload", outcome: "abandoned", totals: { uploaded: 120, skipped: 0, failed: 0, tooRecent: 0, bytes: 900 * MiB, durationSec: 80 }, sources: ["exports"], trigger: "scheduler" },
+  ],
+  config: {
+    schemaVersion: 1, machineConfigPath: "/var/lib/sftpuploader/config.toml", machineConfigWritable: false, userOverridesPath: "~/.config/sftpuploader/overrides.toml",
+    settings: [
+      lock("sftp.key_exchange", "prefer", "machine", true, "Machine Config is read-only for this account"),
+      lock("upload.concurrency", 4, "default"), lock("upload.verification", "size", "machine", true, "Machine Config is read-only for this account"),
+      lock("retry.max_attempts", 5, "env", true, "Set by SFTPUPLOADER_RETRY_MAX_ATTEMPTS"),
+      lock("scan.min_file_age_seconds", 60, "default"), lock("report.format", "csv", "user"),
+      lock("ui.theme", "system", "user"), lock("logging.level", "info", "user") ],
+    sources: [
+      { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "profiles/scanner.toml" },
+      { name: "scanner-b", directory: "/data/scanner-b", remotePath: "/in/b", policy: "archive", profile: "profiles/scanner.toml" },
+      { name: "exports", directory: "/data/exports", remotePath: "/in/exports", policy: "upload", profile: null } ],
+    destination: [ lock("sftp.host", "sftp.example.org", "machine", true), lock("sftp.port", 22, "machine", true), lock("sftp.user", "uploader", "machine", true), lock("sftp.auth", "password", "machine", true) ],
+  },
+  secrets: [ { name: "SFTP_PASSWORD", set: true, viaEnv: false }, { name: "SFTP_KEY_PASSPHRASE", set: false, viaEnv: false } ],
+  problems: [ { severity: "warning", keyPath: "source[2].profile", message: "No packaging profile: every file is uploaded as-is", suggestion: "Fine if intended (policy = upload)" } ],
+  dataDir: { path: "/var/lib/sftpuploader", initialised: true, writable: true, lockHeldByOther: false, schemaVersion: 1 },
+};
+
+const subs = new Set<() => void>();
+const emit = () => { store = { ...store }; subs.forEach((f) => f()); };
+export const useStore = <T,>(sel: (s: Store) => T): T => useSyncExternalStore((f) => { subs.add(f); return () => subs.delete(f); }, () => sel(store));
+export const getStore = () => store;
+
+let timer: number | undefined;
+const note = (line: string) => { if (store.run) store.run.log = [...store.run.log.slice(-200), line]; };
+
+export const mock = {
+  start(req: C.RunRequest) {
+    if (store.run && !store.run.outcome) return;
+    const id = `r-${Math.floor(Math.random() * 9000 + 1000)}`;
+    const names = ["IMG_00412.tif", "IMG_00413.tif", "index.xml", "report_77.csv", "dump.bin"];
+    store.run = { id, mode: req.mode, log: [`started ${req.mode}`, "kex: mlkem768x25519-sha256 (post-quantum)"], progress: null, outcome: null, hostPrompt: null, plan: null, warnings: [] };
+    const phases: C.Phase[] = ["connecting", "scanning", "planning", "uploading", "verifying", "manifest", "finishing"];
+    let t = 0; const total = 18_472, bytesTotal = 42_100 * MiB;
+    emit();
+    clearInterval(timer);
+    timer = window.setInterval(() => {
+      const run = store.run; if (!run) return;
+      t += 1;
+      const ph = req.mode === "dryRun" ? phases[Math.min(2, Math.floor(t / 6))] : phases[Math.min(6, Math.floor(t / 14))];
+      const upl = ph === "uploading" || ph === "verifying" || ph === "manifest" || ph === "finishing";
+      const frac = Math.min(1, Math.max(0, (t - 42) / 56));
+      const done = upl ? Math.floor(total * frac) : 0;
+      run.progress = { runId: id, phase: ph, source: SOURCES[Math.min(2, Math.floor(frac * 3))], filesDone: done, filesTotal: total,
+        bytesDone: Math.floor(bytesTotal * frac), bytesTotal, bytesPerSec: upl ? 38 * MiB + (t % 5) * MiB : 0, etaSec: upl ? Math.round((1 - frac) * 2300) : null,
+        failed: frac > 0.5 ? 2 : 0,
+        active: upl && frac < 1 ? names.slice(0, 3 + (t % 3)).map((n, i) => ({ name: n, bytesDone: ((t * (i + 3) * 3) % 100) * MiB / 10, bytesTotal: (i === 4 ? 800 : 10) * MiB, inArchive: n.endsWith("tif") ? "2026-12-11/batch-0042.zip" : undefined })) : [] };
+      if (t % 10 === 0) note(`${ph}…`);
+      if (frac > 0.5 && t % 17 === 0) note("fileDone failed: scanner-b/0042/IMG_77.tif (timeout) — will retry next run");
+      const finish = req.mode === "dryRun" ? t >= 24 : t >= 104;
+      if (finish) {
+        clearInterval(timer);
+        run.outcome = req.mode === "dryRun" ? "ok" : "someFailed";
+        if (req.mode === "dryRun") { run.plan = plan; run.warnings = plan.warnings.map((w) => w.message); }
+        run.progress = { ...run.progress!, phase: "finishing", active: [], etaSec: 0 };
+        store.history = [{ runId: id, startedAt: "2026-12-11 (now)", mode: req.mode, outcome: run.outcome, totals: { uploaded: req.mode === "dryRun" ? 0 : total - 2, skipped: 0, failed: req.mode === "dryRun" ? 0 : 2, tooRecent: 12, bytes: req.mode === "dryRun" ? 0 : bytesTotal, durationSec: t }, sources: SOURCES, trigger: "gui" }, ...store.history];
+        note(`finished: ${run.outcome} (exit ${({ ok: 0, someFailed: 1 } as Record<string, number>)[run.outcome]})`);
+      }
+      emit();
+    }, 250);
+  },
+  cancel() { clearInterval(timer); if (store.run && !store.run.outcome) { store.run.outcome = "cancelled"; note("cancelled (exit 130)"); emit(); } },
+  dismiss() { if (store.run?.outcome) { store.run = null; emit(); } },
+  setSecret(name: string, set: boolean) { store.secrets = store.secrets.map((s) => (s.name === name ? { ...s, set } : s)); emit(); },
+  setSetting(key: string, value: unknown) { store.config = { ...store.config, settings: store.config.settings.map((s) => (s.key === key && !s.locked ? { ...s, value, layer: "user" } : s)) }; emit(); },
+  files(runId: string): C.FileRow[] { void runId; return [
+    { source: "scanner-b", path: "0042/IMG_77.tif", status: "failed", bytes: 11 * MiB, error: "timeout after 5 attempts" },
+    { source: "scanner-a", path: "0007/IMG_9.tif", status: "failed", bytes: 10 * MiB, error: "remote: permission denied" },
+    { source: "scanner-a", path: "0007/index.xml", status: "uploaded", bytes: 12_000 },
+    { source: "exports", path: "dump.bin", status: "tooRecent", bytes: 800 * MiB },
+    { source: "exports", path: "report_77.csv", status: "uploaded", bytes: 3 * MiB, archive: undefined } ]; },
+};
