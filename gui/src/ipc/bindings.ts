@@ -51,6 +51,11 @@ export const commands = {
 	 * only), one event per file on `events`.
 	 */
 	restore: (request: RestoreRequest, events: Channel<RestoreEvent_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<RestoreReport_Serialize>("restore", { request, events }, options),
+	/**
+	 * Opens the project's releases page (Help) in the default browser. Only
+	 * this fixed address: the window cannot open arbitrary URLs.
+	 */
+	openReleasesPage: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_releases_page", undefined, options),
 	/** The front end has rendered. Ends the launch smoke test. */
 	appReady: (options?: InvokeOptions) => __TAURI_INVOKE<void>("app_ready", undefined, options),
 };

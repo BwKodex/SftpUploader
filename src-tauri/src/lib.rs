@@ -172,6 +172,28 @@ async fn restore(
     .await
 }
 
+/// Opens the project's releases page (Help) in the default browser. Only
+/// this fixed address: the window cannot open arbitrary URLs.
+#[tauri::command]
+async fn open_releases_page() -> Result<(), AppError> {
+    let url = view::RELEASES_URL;
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| AppError::new(AppErrorCode::Io, format!("cannot open {url}: {e}")))
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {
@@ -206,6 +228,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             request_cancel,
             export_plan_summary,
             restore,
+            open_releases_page,
             app_ready,
         ])
         // Byte and file counts stay far below 2^53.
@@ -241,7 +264,6 @@ pub fn run() {
     let hub = RunHub::new(production_deps(), ConfigInputs::from_process(None, None));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .manage(hub)
         .manage(SmokeTest(AtomicBool::new(smoke_test)))
         .invoke_handler(builder.invoke_handler())

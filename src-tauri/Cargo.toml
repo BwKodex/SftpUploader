@@ -26,9 +26,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
 tauri = { version = "2.13", features = [] }
-# Folder and save pickers (Restore, Plan Summary export); the releases link.
+# Folder and save pickers (Restore, Plan Summary export). Not the opener
+# plugin: it pulls in unmaintained zbus crates (RUSTSEC-2026-0370/0371); the
+# releases link uses `open_releases_page` instead.
 tauri-plugin-dialog = "2.9"
-tauri-plugin-opener = "2.7"
 # tauri-specta and specta are release candidates: pinned exactly.
 tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
 specta = { workspace = true, features = ["uuid1"] }

@@ -70,12 +70,15 @@ impl SourceView {
     }
 }
 
+/// The project's releases page (there is no auto-update in v1).
+pub const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+
 pub fn app_info(inputs: &ConfigInputs) -> AppInfo {
     let loaded = load(inputs);
     AppInfo {
         version: sftpuploader_engine::TOOL_VERSION.to_owned(),
         theme: loaded.config().map(|c| c.ui.theme).unwrap_or_default(),
-        releases_url: concat!(env!("CARGO_PKG_REPOSITORY"), "/releases").to_owned(),
+        releases_url: RELEASES_URL.to_owned(),
     }
 }
 

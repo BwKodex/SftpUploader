@@ -2,6 +2,10 @@
 import type {
   AppInfo,
   PlanSummary_Serialize,
+  RestoreEvent_Serialize,
+  RestoreReport_Serialize,
+  RunFileRow_Serialize,
+  RunSummary_Serialize,
   SourceView_Serialize,
   UploadView_Serialize,
 } from "../bindings";
@@ -47,7 +51,11 @@ export function uploadView(patch: Partial<UploadView_Serialize> = {}): UploadVie
   };
 }
 
-export const appInfo: AppInfo = { version: "2026.12.0", theme: "dark" };
+export const appInfo: AppInfo = {
+  version: "2026.12.0",
+  theme: "dark",
+  releasesUrl: "https://github.com/BwKodex/SftpUploader/releases",
+};
 
 export const planSummary: PlanSummary_Serialize = {
   summaryVersion: 1,
@@ -100,3 +108,91 @@ export const planSummary: PlanSummary_Serialize = {
     },
   ],
 };
+
+/** Run ids of the History fixtures. */
+export const RUN = {
+  failed: "11111111-1111-4111-8111-000000000003",
+  scheduler: "11111111-1111-4111-8111-000000000002",
+  running: "11111111-1111-4111-8111-000000000004",
+  ok: "11111111-1111-4111-8111-000000000001",
+};
+
+export function runSummary(runId: string, patch: Partial<RunSummary_Serialize> = {}): RunSummary_Serialize {
+  return {
+    runId,
+    mode: "upload",
+    retryOf: null,
+    startedBy: "operator",
+    machine: "workstation-1",
+    startedAt: "2026-12-10T09:00:00Z",
+    finishedAt: "2026-12-10T09:20:00Z",
+    state: "finished",
+    exitCode: "ok",
+    totals: { succeeded: 120, skipped: 4000, failed: 0 },
+    ...patch,
+  };
+}
+
+/** The Run History, newest first: this account's Runs and another's. */
+export function runs(): RunSummary_Serialize[] {
+  return [
+    runSummary(RUN.running, {
+      startedBy: "scheduler-account",
+      machine: "server-1",
+      startedAt: "2026-12-11T03:00:00Z",
+      finishedAt: null,
+      state: "running",
+      exitCode: null,
+      totals: { succeeded: 10, skipped: 0, failed: 0 },
+    }),
+    runSummary(RUN.failed, {
+      startedAt: "2026-12-10T15:00:00Z",
+      finishedAt: "2026-12-10T15:30:00Z",
+      exitCode: "someFailed",
+      totals: { succeeded: 40, skipped: 100, failed: 2 },
+    }),
+    runSummary(RUN.scheduler, {
+      startedBy: "scheduler-account",
+      machine: "server-1",
+      startedAt: "2026-12-10T03:00:00Z",
+      state: "abandoned",
+      exitCode: null,
+      totals: { succeeded: 5, skipped: 0, failed: 0 },
+    }),
+    runSummary(RUN.ok),
+  ];
+}
+
+export function runFiles(): Record<string, RunFileRow_Serialize[]> {
+  return {
+    [RUN.failed]: [
+      { source: "scanner-a", path: "g1/img_0001.tif", outcome: "succeeded", reason: null, bytesSent: 8 * MiB },
+      { source: "scanner-a", path: "g1/img_0002.tif", outcome: "failed", reason: "upload failed: permission denied", bytesSent: null },
+      { source: "scanner-b", path: "run-7/_run.zip", outcome: "failed", reason: "connection lost", bytesSent: null },
+    ],
+    [RUN.ok]: [{ source: "scanner-b", path: "a/001.dat", outcome: "succeeded", reason: null, bytesSent: 4 * MiB }],
+  };
+}
+
+/** A restore: the Manifest, two files restored and one failure. */
+export function restoreEvents(dryRun: boolean): RestoreEvent_Serialize[] {
+  const ok = dryRun ? "verified" : "restored";
+  return [
+    { kind: "manifestChosen", manifest: "/backup/manifest.json", source: "scanner-a", generatedAt: "2026-12-10T15:30:00Z", complete: false },
+    { kind: "item", path: "g1/img_0001.tif", archive: "g1.zip", status: ok, reason: null },
+    { kind: "item", path: "g1/notes.xml", archive: null, status: ok, reason: null },
+    { kind: "item", path: "g2/img_0007.tif", archive: "g2.zip", status: "failed", reason: "SHA-256 mismatch" },
+  ];
+}
+
+export function restoreReport(dryRun: boolean): RestoreReport_Serialize {
+  return {
+    manifest: "/backup/manifest.json",
+    restored: dryRun ? 0 : 2,
+    alreadyPresent: 0,
+    verified: dryRun ? 2 : 0,
+    failed: 1,
+    exitCode: "someFailed",
+    error: null,
+  };
+}

@@ -42,6 +42,10 @@ export function describeEvent(e: RunEvent): string | null {
       if (e.outcome === "succeeded") return `${e.source}: wrote ${e.name}`;
       if (e.outcome === "failed") return `${e.source}: FAILED ${e.name}${e.reason ? `: ${e.reason}` : ""}`;
       return null;
+    case "hostKeyPrompt":
+      return `unknown host key of ${e.host}: ${e.sha256}; waiting for your answer`;
+    case "hostKeyDecided":
+      return e.accepted ? "host key trusted and saved" : "host key rejected";
     case "kexNegotiated":
       return `key exchange: ${e.algorithm} (${e.postQuantum ? "post-quantum hybrid" : "classical"})`;
     case "warning":

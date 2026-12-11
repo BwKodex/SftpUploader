@@ -21,6 +21,13 @@ export interface FileRow {
   archive: { members: number; bytes: number } | null;
 }
 
+export interface HostKeyAsk {
+  host: string;
+  port: number;
+  sha256: string;
+  md5: string;
+}
+
 export interface SourceGroup {
   name: string;
   scanned: { files: number; bytes: number } | null;
@@ -51,6 +58,8 @@ export class RunStore {
   progress: ProgressSnapshot | null = null;
   phase: Phase = "starting";
   kex: { algorithm: string; postQuantum: boolean } | null = null;
+  /** The unpinned host key the Run waits on, until it is answered. */
+  hostKey: HostKeyAsk | null = null;
   log: string[] = [];
   private groupsByName = new Map<string, SourceGroup & { index: Map<string, FileRow> }>();
   private archives = new Map<string, { members: number; bytes: number }>();
@@ -137,11 +146,18 @@ export class RunStore {
         g.counts[row.outcome] += 1;
         break;
       }
+      case "hostKeyPrompt":
+        this.hostKey = { host: event.host, port: event.port, sha256: event.sha256, md5: event.md5 };
+        break;
+      case "hostKeyDecided":
+        this.hostKey = null;
+        break;
       case "kexNegotiated":
         this.kex = { algorithm: event.algorithm, postQuantum: event.postQuantum };
         break;
       case "finished":
         this.result = event.result;
+        this.hostKey = null;
         this.phase = "finished";
         break;
       default:
