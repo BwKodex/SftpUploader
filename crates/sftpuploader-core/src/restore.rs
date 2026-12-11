@@ -24,6 +24,7 @@ use crate::run::ExitCode;
 
 /// What to restore, from where, to where.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreRequest {
     /// The folder of downloaded objects plus the Manifest.
@@ -37,6 +38,7 @@ pub struct RestoreRequest {
 /// The outcome of one file of the Source (a kept file or an Archive member),
 /// or of an Archive object itself when the Archive is unusable or corrupt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub enum RestoreStatus {
     /// Written to the target.
@@ -51,13 +53,16 @@ pub enum RestoreStatus {
 
 /// One line of progress, in Manifest order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum RestoreEvent {
     /// The Manifest the restore follows.
+    #[serde(rename_all = "camelCase")]
     ManifestChosen {
         manifest: PathBuf,
         source: String,
         #[serde(with = "time::serde::rfc3339")]
+        #[cfg_attr(feature = "specta", specta(type = String))]
         generated_at: OffsetDateTime,
         /// False when the Manifest lists failed or deferred files: those are
         /// not on the server and cannot be restored.
@@ -68,6 +73,7 @@ pub enum RestoreEvent {
 
 /// One restored (or not) file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreItem {
     /// Source-relative path (forward slashes): the file restored, or the
@@ -81,6 +87,7 @@ pub struct RestoreItem {
 
 /// The totals and the exit code (as for every command).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreReport {
     /// The Manifest followed; `None` when none was found.

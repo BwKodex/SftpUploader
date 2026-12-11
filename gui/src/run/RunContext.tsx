@@ -17,7 +17,11 @@ export interface RunController {
   error: AppError | null;
   clearError(): void;
   start(request: StartRun): Promise<void>;
+  /** History's "Retry N failed": a new Run of the files that failed in `runId`. True when it started. */
+  retry(runId: string): Promise<boolean>;
   cancel(): Promise<void>;
+  /** Answers the Run's host-key question (accepting saves the key). */
+  answerHostKey(accept: boolean): Promise<void>;
 }
 
 const RunContext = createContext<RunController | null>(null);
@@ -65,15 +69,42 @@ export function RunProvider({ children }: { children: ReactNode }) {
   );
   const busy = store !== null && !store.finished;
 
-  const start = useCallback(async (request: StartRun) => {
-    setError(null);
-    const next = new RunStore();
-    const { events, progress } = channels(next);
+  const launch = useCallback(
+    async (begin: (events: Channel<RunEvent>, progress: Channel<ProgressSnapshot>) => Promise<string>) => {
+      setError(null);
+      const next = new RunStore();
+      const { events, progress } = channels(next);
+      try {
+        next.runId = await begin(events, progress);
+        setStore(next);
+        return true;
+      } catch (e) {
+        next.dispose();
+        setError(asAppError(e));
+        return false;
+      }
+    },
+    [],
+  );
+
+  const start = useCallback(
+    async (request: StartRun) => {
+      await launch((events, progress) => commands.startRun(request, events, progress));
+    },
+    [launch],
+  );
+
+  const retry = useCallback(
+    (runId: string) => launch((events, progress) => commands.retryFailed(runId, events, progress)),
+    [launch],
+  );
+
+  const answerHostKey = useCallback(async (accept: boolean) => {
+    const runId = storeRef.current?.runId;
+    if (!runId) return;
     try {
-      next.runId = await commands.startRun(request, events, progress);
-      setStore(next);
+      await commands.confirmHostKey(runId, accept);
     } catch (e) {
-      next.dispose();
       setError(asAppError(e));
     }
   }, []);
@@ -89,9 +120,9 @@ export function RunProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<RunController>(
-    () => ({ store, busy, error, clearError: () => setError(null), start, cancel }),
+    () => ({ store, busy, error, clearError: () => setError(null), start, retry, cancel, answerHostKey }),
     // `version` re-creates the value so consumers re-render on Run changes.
-    [store, busy, error, start, cancel, version],
+    [store, busy, error, start, retry, cancel, answerHostKey, version],
   );
   return <RunContext.Provider value={value}>{children}</RunContext.Provider>;
 }

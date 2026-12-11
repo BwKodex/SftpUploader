@@ -1,8 +1,11 @@
 // The sidebar's screens, in order. Each screen is one component under
 // src/screens/<name>/; later tickets replace a placeholder by pointing its
-// entry at the real screen (History/Restore/Help: #46, Settings: #47).
+// entry at the real screen (Settings: #47).
 import type { ComponentType } from "react";
 import { UploadScreen } from "../screens/upload/UploadScreen";
+import { HelpScreen } from "../screens/help/HelpScreen";
+import { HistoryScreen } from "../screens/history/HistoryScreen";
+import { RestoreScreen } from "../screens/restore/RestoreScreen";
 import { placeholder } from "../screens/Placeholder";
 
 export type ScreenId = "upload" | "history" | "restore" | "settings" | "help";
@@ -20,8 +23,8 @@ export interface Screen {
 
 export const SCREENS: Screen[] = [
   { id: "upload", label: "Upload", component: UploadScreen },
-  { id: "history", label: "History", component: placeholder("History", "Past Runs, per-file Reports and retry of failed files.") },
-  { id: "restore", label: "Restore", component: placeholder("Restore", "Restore files from Archives on this machine.") },
+  { id: "history", label: "History", component: HistoryScreen },
+  { id: "restore", label: "Restore", component: RestoreScreen },
   { id: "settings", label: "Settings", component: placeholder("Settings", "Destination, Sources, rules, profiles, Secrets and logging.") },
-  { id: "help", label: "Help", component: placeholder("Help", "Help topics and version information.") },
+  { id: "help", label: "Help", component: HelpScreen },
 ];

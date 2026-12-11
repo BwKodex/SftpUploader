@@ -110,12 +110,28 @@ pub enum RemoteErrorKind {
     /// The server does not support the operation (for example posix-rename).
     Unsupported,
     Failed,
+    /// `connect`: no `sftp.host_key_fingerprint` is configured and the
+    /// server presented [`RemoteError::host_key`]. The engine may ask the
+    /// user ([`crate::host_key::HostKeyDecider`]) and connect again with it
+    /// pinned.
+    UnknownHostKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteError {
     pub kind: RemoteErrorKind,
     pub message: String,
+    /// The host key the server presented, for [`RemoteErrorKind::UnknownHostKey`].
+    pub host_key: Option<PresentedHostKey>,
+}
+
+/// A server's host key, in the two fingerprint forms a pin accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedHostKey {
+    /// `SHA256:<base64 without padding>`, as `ssh-keygen -l` prints it.
+    pub sha256: String,
+    /// `MD5:aa:bb:...` (lower-case hex), as `ssh-keygen -l -E md5` prints it.
+    pub md5: String,
 }
 
 impl RemoteError {
@@ -123,6 +139,15 @@ impl RemoteError {
         Self {
             kind,
             message: message.into(),
+            host_key: None,
+        }
+    }
+
+    /// No pin is configured and the server presented `key`.
+    pub fn unknown_host_key(message: impl Into<String>, key: PresentedHostKey) -> Self {
+        Self {
+            host_key: Some(key),
+            ..Self::new(RemoteErrorKind::UnknownHostKey, message)
         }
     }
 

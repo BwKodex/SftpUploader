@@ -5,6 +5,7 @@ import iconUrl from "../../../assets/icon/sftpuploader.svg";
 import { commands } from "../ipc/bindings";
 import type { AppInfo } from "../ipc/bindings";
 import { RunProvider, useRun } from "../run/RunContext";
+import { HostKeyModal } from "./HostKeyModal";
 import { SCREENS } from "./screens";
 import type { ScreenId } from "./screens";
 import { useTheme } from "./theme";
@@ -64,6 +65,7 @@ function Shell() {
       <main>
         <Screen navigate={setPage} />
       </main>
+      <HostKeyModal />
     </div>
   );
 }
