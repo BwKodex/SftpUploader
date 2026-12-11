@@ -289,3 +289,31 @@ fn source_semantics_are_checked() {
         "{lines:#?}"
     );
 }
+
+#[test]
+fn companion_templates_may_only_use_known_placeholders() {
+    let (_dir, inputs) = machine(
+        r#"
+        schema_version = 1
+        [[source]]
+        name = "alpha"
+        directory = "/x"
+        [[source.rules]]
+        kind = "keep"
+        pattern = '^(?<base>.*)\.idx$'
+        companion = "{dir}/{base}.dat"
+        [[source.rules]]
+        kind = "keep"
+        pattern = '\.idx$'
+        companion = "{stem}.dat"
+        "#,
+    );
+    let lines = problem_lines(&inputs);
+    let companions: Vec<&String> = lines.iter().filter(|l| l.contains("companion")).collect();
+    assert_eq!(companions.len(), 1, "{lines:#?}");
+    assert!(
+        companions[0].starts_with("Error source[alpha].rules[1].companion |")
+            && companions[0].contains("{stem}"),
+        "{lines:#?}"
+    );
+}

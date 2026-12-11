@@ -7,9 +7,9 @@
 //! files. Everything else is uploaded as-is.
 //!
 //! The plan holds indices into the caller's file list, so the engine keeps
-//! its own file records. The packaging-policy model (#33 onwards) is meant
-//! to produce the same [`Plan`] shape, adding Run Unit and Group to
-//! [`PlannedArchive`].
+//! its own file records. The packaging model ([`crate::packaging`]) runs
+//! these rules after a Source's Ignore, Keep and Archive rules and produces
+//! the same [`Plan`] shape.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -44,6 +44,11 @@ pub struct Plan {
     pub as_is: Vec<usize>,
     /// Sorted by `path` ([`compare_paths`]).
     pub archives: Vec<PlannedArchive>,
+    /// Indices of files an Ignore Rule excluded, in input order.
+    pub ignored: Vec<usize>,
+    /// Indices of files no rule selected, so they followed the Packaging
+    /// Policy (uploaded as-is or packed), in input order.
+    pub default_routed: Vec<usize>,
 }
 
 /// One Archive to build.
@@ -51,8 +56,9 @@ pub struct Plan {
 pub struct PlannedArchive {
     /// Source-relative path of the Archive object.
     pub path: String,
-    /// The Archive Rule's name (Manifest `rule`).
-    pub rule: String,
+    /// The Archive Rule's name (Manifest `rule`); `None` for an Archive of
+    /// files packed by the `archive` Packaging Policy.
+    pub rule: Option<String>,
     /// `per_directory` only: the directory the entry names are relative to
     /// (Manifest `entryBase`; empty for the Source root).
     pub entry_base: Option<String>,
@@ -104,10 +110,22 @@ impl LegacyRules {
 
     /// Plans the given files (any order).
     pub fn plan(&self, files: &[PlanFile], names: &NameContext) -> Plan {
+        self.plan_indices(files, 0..files.len(), names)
+    }
+
+    /// Plans only the files at `indices` (the rest of `files` is not
+    /// considered, except as names an Archive may collide with).
+    pub(crate) fn plan_indices(
+        &self,
+        files: &[PlanFile],
+        indices: impl IntoIterator<Item = usize>,
+        names: &NameContext,
+    ) -> Plan {
         // (rule index, directory or None for per_rule) -> member indices.
         let mut groups: BTreeMap<(usize, Option<String>), Vec<usize>> = BTreeMap::new();
         let mut as_is = Vec::new();
-        for (index, file) in files.iter().enumerate() {
+        for index in indices {
+            let file = &files[index];
             let Some(rule_index) = self
                 .rules
                 .iter()
@@ -153,7 +171,7 @@ impl LegacyRules {
             members.sort_by(|a, b| compare_entry_names(&a.entry_name, &b.entry_name));
             archives.push(PlannedArchive {
                 path,
-                rule: rule.name.clone(),
+                rule: Some(rule.name.clone()),
                 entry_base: dir,
                 members,
                 collision: None,
@@ -163,11 +181,19 @@ impl LegacyRules {
 
         mark_collisions(&mut archives, files, &as_is);
         archives.sort_by(|a, b| compare_paths(&a.path, &b.path));
-        Plan { as_is, archives }
+        Plan {
+            as_is,
+            archives,
+            ..Plan::default()
+        }
     }
 }
 
-fn mark_collisions(archives: &mut [PlannedArchive], files: &[PlanFile], as_is: &[usize]) {
+pub(crate) fn mark_collisions(
+    archives: &mut [PlannedArchive],
+    files: &[PlanFile],
+    as_is: &[usize],
+) {
     let mut archive_paths: HashMap<String, usize> = HashMap::new();
     for archive in archives.iter() {
         *archive_paths.entry(archive.path.clone()).or_default() += 1;
@@ -188,11 +214,11 @@ fn mark_collisions(archives: &mut [PlannedArchive], files: &[PlanFile], as_is: &
 }
 
 /// The directory part of a Source-relative path (`""` at the root).
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
 }
 
-fn expand(template: &str, rule: &str, dir: &str, date: Date) -> String {
+pub(crate) fn expand(template: &str, rule: &str, dir: &str, date: Date) -> String {
     let date = format!(
         "{:04}-{:02}-{:02}",
         date.year(),

@@ -1,7 +1,7 @@
 //! The Run itself: connect, scan, upload as-is, write the Manifest.
 //!
-//! Deliberately simple for now: one session, files one at a time, legacy
-//! Archives only (`archive.rules`), no verification. Later tickets add the
+//! Deliberately simple for now: one session, files one at a time, the
+//! packaging rules without groups or run units, no verification. Later tickets add the
 //! rest behind the same `RunHandle` contract.
 //!
 //! With an Upload State ([`StateStore`]) a Run records itself in the Run
@@ -13,13 +13,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sftpuploader_core::archive::{
-    LegacyRules, NameContext, Plan as ArchivePlan, PlanFile, PlannedArchive,
-};
+use sftpuploader_core::archive::{NameContext, Plan as ArchivePlan, PlanFile, PlannedArchive};
 use sftpuploader_core::config::{Config, KeyExchange, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
     ManifestHeader, ManifestNode, Problem, RunKind, compare_paths, write_manifest,
 };
+use sftpuploader_core::packaging::Packager;
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
@@ -72,7 +71,8 @@ struct Run {
     leftovers: Vec<(RunId, InFlight)>,
     /// The heartbeat and cancel-request poll, while the Run lasts.
     watch: Option<tokio::task::JoinHandle<()>>,
-    rules: LegacyRules,
+    /// The compiled packaging rules of each selected Source, by name.
+    packagers: HashMap<String, Packager>,
 }
 
 /// What the plan decided for one listed file.
@@ -98,7 +98,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         state: ctx.state,
         leftovers: Vec::new(),
         watch: None,
-        rules: LegacyRules::default(),
+        packagers: HashMap::new(),
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -370,11 +370,14 @@ impl Run {
         };
 
         // Configuration problems surface before anything connects.
-        self.rules = LegacyRules::compile(&self.config.archive.rules).map_err(|e| {
-            self.warn(None, e.to_string());
-            Stop::Exit(ExitCode::ConfigError)
-        })?;
         let selected = self.selected_sources(selection)?;
+        for config in &selected {
+            let packager = Packager::compile(&self.config, config).map_err(|e| {
+                self.warn(Some(&config.name), e.to_string());
+                Stop::Exit(ExitCode::ConfigError)
+            })?;
+            self.packagers.insert(config.name.clone(), packager);
+        }
         let mut sources = Vec::new();
         for config in selected {
             match self.deps.sources.open(&config, self.deps.secrets.as_ref()) {
@@ -458,6 +461,16 @@ impl Run {
 
         let remote_dir = self.config.remote_path_of(config);
         let packaging = self.archive_plan(name, &files);
+        for &index in &packaging.ignored {
+            self.emit(RunEvent::FileOutcome {
+                source: name.to_owned(),
+                path: files[index].relative_path.clone(),
+                outcome: FileOutcome::Ignored,
+                reason: Some("ignore rule".to_owned()),
+                bytes_sent: None,
+                upload_time: None,
+            });
+        }
         let loose: Vec<SourceFile> = packaging.as_is.iter().map(|&i| files[i].clone()).collect();
         let (plans, known) = self.plan(name, &remote_dir, source, &loose).await?;
         let mut items: Vec<Item> = loose
@@ -722,12 +735,6 @@ impl Run {
 
     /// Plans the Source's files with the legacy `archive.rules`.
     fn archive_plan(&self, source: &str, files: &[SourceFile]) -> ArchivePlan {
-        if self.rules.is_empty() {
-            return ArchivePlan {
-                as_is: (0..files.len()).collect(),
-                archives: Vec::new(),
-            };
-        }
         let plan_files: Vec<PlanFile> = files
             .iter()
             .map(|f| PlanFile {
@@ -739,7 +746,7 @@ impl Run {
             source: source.to_owned(),
             date: self.started_at.to_offset(time::UtcOffset::UTC).date(),
         };
-        self.rules.plan(&plan_files, &names)
+        self.packagers[source].plan(&plan_files, &names)
     }
 
     /// Records a file or Archive already delivered unchanged.
@@ -965,13 +972,15 @@ fn member_digest(built: &BuiltArchive) -> String {
 
 /// The Manifest node of a built Archive.
 fn archive_node(archive: &PlannedArchive, built: BuiltArchive) -> ManifestNode {
-    let node = ManifestNode::archive(
+    let mut node = ManifestNode::archive(
         archive.path.clone(),
         built.size,
         built.sha256,
         built.members,
-    )
-    .with_rule(archive.rule.clone());
+    );
+    if let Some(rule) = &archive.rule {
+        node = node.with_rule(rule.clone());
+    }
     match &archive.entry_base {
         Some(base) => node.with_entry_base(base.clone()),
         None => node,
