@@ -16,6 +16,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use crate::config::PackagingPolicy;
+
 /// The Manifest JSON Schema (schema v1 with the additive SftpUploader fields).
 pub const SCHEMA_JSON: &str = include_str!("../../../docs/manifest.schema.json");
 
@@ -54,6 +56,35 @@ pub struct ManifestHeader {
     pub machine_name: String,
     /// Names of earlier Manifests this one replaces (run-stamped Manifests).
     pub supersedes: Vec<String>,
+    /// How the Source was packaged (top-level `packaging`); omitted if `None`.
+    pub packaging: Option<Packaging>,
+}
+
+/// The Manifest's `packaging` object: patterns and versions only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packaging {
+    pub policy: PackagingPolicy,
+    /// The Packaging Profile the Source used, if any.
+    pub profile: Option<ProfileInfo>,
+    /// The pinned deflate encoder; only when a member is compressed.
+    pub encoder: Option<EncoderInfo>,
+}
+
+/// `packaging.profile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileInfo {
+    pub name: String,
+    pub version: u64,
+    /// Lower-case hex SHA-256 of the profile file.
+    pub sha256: String,
+}
+
+/// `packaging.encoder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderInfo {
+    pub name: String,
+    pub version: String,
+    pub level: i64,
 }
 
 /// A file of the Source whose newest version is not on the server
@@ -84,6 +115,10 @@ pub enum NodeKind {
         /// Legacy `per_directory` Archives: the directory prefix the entry
         /// names are relative to (Manifest `entryBase`).
         entry_base: Option<String>,
+        /// The Run Unit the Archive belongs to (Manifest `runUnit`).
+        run_unit: Option<String>,
+        /// The Group it holds (Manifest `group`); `None` when run-level.
+        group: Option<String>,
     },
 }
 
@@ -125,6 +160,8 @@ impl ManifestNode {
                 members,
                 rule: None,
                 entry_base: None,
+                run_unit: None,
+                group: None,
             },
             ..Self::file(path, size, sha256)
         }
@@ -143,6 +180,22 @@ impl ManifestNode {
     pub fn with_entry_base(mut self, base: impl Into<String>) -> Self {
         if let NodeKind::Archive { entry_base, .. } = &mut self.kind {
             *entry_base = Some(base.into());
+        }
+        self
+    }
+
+    /// Records the Run Unit of an Archive node (no effect on a file).
+    pub fn with_run_unit(mut self, value: impl Into<String>) -> Self {
+        if let NodeKind::Archive { run_unit, .. } = &mut self.kind {
+            *run_unit = Some(value.into());
+        }
+        self
+    }
+
+    /// Records the Group of an Archive node (no effect on a file).
+    pub fn with_group(mut self, value: impl Into<String>) -> Self {
+        if let NodeKind::Archive { group, .. } = &mut self.kind {
+            *group = Some(value.into());
         }
         self
     }
@@ -199,6 +252,9 @@ where
     }
     json.end_object()?;
 
+    if let Some(packaging) = &header.packaging {
+        write_packaging(&mut json, packaging)?;
+    }
     write_problems(&mut json, "failures", failures)?;
     write_problems(&mut json, "deferred", deferred)?;
     write_tree(&mut json, nodes())?;
@@ -211,6 +267,33 @@ fn timestamp(at: OffsetDateTime) -> String {
     at.to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .expect("a UTC timestamp always formats as RFC 3339")
+}
+
+fn write_packaging<W: Write>(json: &mut JsonWriter<W>, packaging: &Packaging) -> io::Result<()> {
+    json.begin_object(Some("packaging"))?;
+    json.string(
+        "policy",
+        match packaging.policy {
+            PackagingPolicy::Upload => "Upload",
+            PackagingPolicy::Archive => "Archive",
+        },
+    )?;
+    if let Some(profile) = &packaging.profile {
+        json.begin_object(Some("profile"))?;
+        json.string("name", &profile.name)?;
+        json.number("version", profile.version)?;
+        json.string("sha256", &profile.sha256)?;
+        json.end_object()?;
+    }
+    if let Some(encoder) = &packaging.encoder {
+        json.begin_object(Some("encoder"))?;
+        json.string("name", &encoder.name)?;
+        json.string("version", &encoder.version)?;
+        json.element(Some("level"))?;
+        write!(json.out, "{}", encoder.level)?;
+        json.end_object()?;
+    }
+    json.end_object()
 }
 
 fn write_problems<W: Write>(
@@ -275,11 +358,21 @@ fn write_node_fields<W: Write>(json: &mut JsonWriter<W>, node: &ManifestNode) ->
         json.boolean("directUpload", true)?;
     }
     if let NodeKind::Archive {
-        rule, entry_base, ..
+        rule,
+        entry_base,
+        run_unit,
+        group,
+        ..
     } = &node.kind
     {
         if let Some(rule) = rule {
             json.string("rule", rule)?;
+        }
+        if let Some(run_unit) = run_unit {
+            json.string("runUnit", run_unit)?;
+        }
+        if let Some(group) = group {
+            json.string("group", group)?;
         }
         if let Some(entry_base) = entry_base {
             json.string("entryBase", entry_base)?;

@@ -10,6 +10,15 @@
 //! companion template expanded for that file) was found in the scan and is
 //! itself kept; otherwise the file falls through to the Archive rules and
 //! the policy default.
+//!
+//! With a `group_pattern` or `run_pattern`, packed files go to one Archive
+//! per (Archive rule if any, Run Unit, Group): `{run}/{group}.zip`, or the
+//! run-level `{run}/_run.zip` for files without a Group (`{run}/` is
+//! dropped for files without a Run Unit). Entry names are the full
+//! Source-relative paths, so extracting every Archive at the Source root
+//! rebuilds the tree; a manual `unzip` inside a run folder repeats the
+//! prefix (use `unzip -d <Source root>`). The global legacy `archive.rules`
+//! ignore both patterns.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

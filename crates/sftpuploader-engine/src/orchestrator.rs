@@ -1,7 +1,7 @@
 //! The Run itself: connect, scan, upload as-is, write the Manifest.
 //!
 //! Deliberately simple for now: one session, files one at a time, the
-//! packaging rules without groups or run units, no verification. Later tickets add the
+//! packaging rules, no verification. Later tickets add the
 //! rest behind the same `RunHandle` contract.
 //!
 //! With an Upload State ([`StateStore`]) a Run records itself in the Run
@@ -16,7 +16,7 @@ use std::time::Duration;
 use sftpuploader_core::archive::{NameContext, Plan as ArchivePlan, PlanFile, PlannedArchive};
 use sftpuploader_core::config::{Config, KeyExchange, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
-    ManifestHeader, ManifestNode, Problem, RunKind, compare_paths, write_manifest,
+    ManifestHeader, ManifestNode, Packaging, Problem, RunKind, compare_paths, write_manifest,
 };
 use sftpuploader_core::packaging::Packager;
 use sftpuploader_core::run::{ExitCode, FileOutcome};
@@ -471,13 +471,28 @@ impl Run {
                 upload_time: None,
             });
         }
-        let loose: Vec<SourceFile> = packaging.as_is.iter().map(|&i| files[i].clone()).collect();
+        let held = self.too_recent(config, &files, &packaging);
+        let loose: Vec<SourceFile> = packaging
+            .as_is
+            .iter()
+            .filter(|&&i| !held.files.contains(&i))
+            .map(|&i| files[i].clone())
+            .collect();
         let (plans, known) = self.plan(name, &remote_dir, source, &loose).await?;
+        let mut nodes = Vec::new();
+        let deferred = self.defer(name, &files, &packaging, &held, &known, &mut nodes);
         let mut items: Vec<Item> = loose
             .iter()
             .zip(plans)
             .map(|(file, plan)| Item::File(file, plan))
-            .chain(packaging.archives.iter().map(Item::Archive))
+            .chain(
+                packaging
+                    .archives
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, _)| !held.archives.contains(n))
+                    .map(|(_, archive)| Item::Archive(archive)),
+            )
             .collect();
         items.sort_by(|a, b| compare_paths(a.path(), b.path()));
         // Archive sizes are known only once built; members' sizes stand in.
@@ -497,7 +512,6 @@ impl Run {
 
         self.phase(Phase::Uploading, Some(name));
         let mut known_dirs = HashSet::new();
-        let mut nodes = Vec::new();
         let mut failures = Vec::new();
         let mut staging: Option<Staging> = None;
         for item in items {
@@ -650,16 +664,21 @@ impl Run {
         }
         drop(staging);
         failures.sort_by(|a: &Problem, b: &Problem| compare_paths(&a.path, &b.path));
+        nodes.sort_by(|a, b| compare_paths(&a.path, &b.path));
 
         self.check_cancelled()?;
         // The Manifest never claims more than the Upload State holds.
         self.flush_state().await;
         self.phase(Phase::Manifest, Some(name));
+        let problems = Problems {
+            failures: &failures,
+            deferred: &deferred,
+        };
         self.upload_manifest(
-            name,
+            config,
             &remote_dir,
             kind,
-            &failures,
+            problems,
             &nodes,
             session,
             &mut known_dirs,
@@ -731,6 +750,115 @@ impl Run {
             plans.push(plan);
         }
         Ok((plans, known))
+    }
+
+    /// Decides what Too Recent holds back: an as-is file modified less than
+    /// `scan.min_file_age_seconds` before the Run started, or at or after
+    /// `scan.modified_before`; an Archive with such a member, as a whole; and
+    /// a run-level Archive while any file of its Run Unit is Too Recent.
+    fn too_recent(&self, config: &SourceConfig, files: &[SourceFile], plan: &ArchivePlan) -> Held {
+        let min_age = config
+            .scan
+            .min_file_age_seconds
+            .unwrap_or(self.config.scan.min_file_age_seconds);
+        let cutoff = config
+            .scan
+            .modified_before
+            .or(self.config.scan.modified_before);
+        if min_age == 0 && cutoff.is_none() {
+            return Held::default();
+        }
+        let settled_after = self.started_at - Duration::from_secs(min_age);
+        let recent = |i: usize| {
+            let modified = files[i].modified;
+            (min_age > 0 && modified > settled_after) || cutoff.is_some_and(|c| modified >= c)
+        };
+        let packed = plan
+            .archives
+            .iter()
+            .flat_map(|a| a.members.iter().map(|m| m.index));
+        let packager = &self.packagers[&config.name];
+        let unsettled: HashSet<Option<String>> = plan
+            .as_is
+            .iter()
+            .copied()
+            .chain(packed)
+            .filter(|&i| recent(i))
+            .map(|i| packager.run_unit_of(&files[i].relative_path))
+            .collect();
+        Held {
+            files: plan.as_is.iter().copied().filter(|&i| recent(i)).collect(),
+            archives: plan
+                .archives
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    a.members.iter().any(|m| recent(m.index))
+                        || (a.run_level && unsettled.contains(&a.run_unit))
+                })
+                .map(|(n, _)| n)
+                .collect(),
+        }
+    }
+
+    /// Reports what Too Recent holds back (Skipped, reason Too Recent) and
+    /// returns the Manifest's `deferred` list. A held-back file delivered
+    /// earlier stays in the Manifest with what was delivered.
+    fn defer(
+        &mut self,
+        source: &str,
+        files: &[SourceFile],
+        plan: &ArchivePlan,
+        held: &Held,
+        known: &HashMap<String, FileState>,
+        nodes: &mut Vec<ManifestNode>,
+    ) -> Vec<Problem> {
+        const REASON: &str = "Too Recent";
+        let mut paths: Vec<&str> = held
+            .files
+            .iter()
+            .map(|&i| files[i].relative_path.as_str())
+            .chain(
+                held.archives
+                    .iter()
+                    .map(|&n| plan.archives[n].path.as_str()),
+            )
+            .collect();
+        paths.sort_by(|a, b| compare_paths(a, b));
+        for path in paths {
+            self.totals.skipped += 1;
+            self.emit(RunEvent::FileOutcome {
+                source: source.to_owned(),
+                path: path.to_owned(),
+                outcome: FileOutcome::Skipped,
+                reason: Some(REASON.to_owned()),
+                bytes_sent: None,
+                upload_time: None,
+            });
+        }
+
+        let mut deferred = Vec::new();
+        for &i in &held.files {
+            let file = &files[i];
+            if let Some(stored) = known.get(&file.relative_path)
+                && stored.kind == StoredKind::File
+            {
+                nodes.push(stored_node(file, stored));
+            }
+            deferred.push(Problem {
+                path: file.relative_path.clone(),
+                reason: REASON.to_owned(),
+            });
+        }
+        for &n in &held.archives {
+            let archive = &plan.archives[n];
+            deferred.extend(archive.members.iter().map(|m| Problem {
+                path: files[m.index].relative_path.clone(),
+                reason: format!("Archive {}: {REASON}", archive.path),
+            }));
+        }
+        deferred.sort_by(|a, b| compare_paths(&a.path, &b.path));
+        deferred
     }
 
     /// Plans the Source's files with the legacy `archive.rules`.
@@ -890,14 +1018,15 @@ impl Run {
     #[allow(clippy::too_many_arguments)]
     async fn upload_manifest(
         &mut self,
-        source: &str,
+        config: &SourceConfig,
         remote_dir: &str,
         kind: RunKind,
-        failures: &[Problem],
+        problems: Problems<'_>,
         nodes: &[ManifestNode],
         session: &mut dyn RemoteSession,
         known_dirs: &mut HashSet<String>,
     ) {
+        let source = config.name.as_str();
         let json_name = self.config.manifest.json_name.clone();
         let tool_file = |outcome, reason| RunEvent::ToolFile {
             source: source.to_owned(),
@@ -908,7 +1037,7 @@ impl Run {
         self.emit(tool_file(FileOutcome::Uploading, None));
         let header = ManifestHeader {
             source: source.to_owned(),
-            complete: failures.is_empty(),
+            complete: problems.failures.is_empty() && problems.deferred.is_empty(),
             run_id: self.run_id,
             started_at: self.started_at,
             completed_at: self.deps.clock.now(),
@@ -916,10 +1045,21 @@ impl Run {
             tool_version: sftpuploader_core::TOOL_VERSION.to_owned(),
             machine_name: gethostname::gethostname().to_string_lossy().into_owned(),
             supersedes: Vec::new(),
+            packaging: Some(Packaging {
+                policy: config.packaging_policy,
+                profile: None,
+                encoder: None,
+            }),
         };
         let mut json = Vec::new();
-        write_manifest(&mut json, &header, failures, &[], || nodes.iter())
-            .expect("writing to memory cannot fail");
+        write_manifest(
+            &mut json,
+            &header,
+            problems.failures,
+            problems.deferred,
+            || nodes.iter(),
+        )
+        .expect("writing to memory cannot fail");
 
         let target = join_remote(remote_dir, &json_name);
         let acked = AckedBytes::new();
@@ -943,6 +1083,22 @@ impl Run {
             }
         }
     }
+}
+
+/// What a Source's Manifest lists besides its objects.
+#[derive(Clone, Copy)]
+struct Problems<'a> {
+    failures: &'a [Problem],
+    deferred: &'a [Problem],
+}
+
+/// What Too Recent holds back in this Run.
+#[derive(Default)]
+struct Held {
+    /// Indices of as-is files.
+    files: HashSet<usize>,
+    /// Indices into the plan's Archives.
+    archives: HashSet<usize>,
 }
 
 /// One object to upload: a file as-is (with its plan) or an Archive.
@@ -980,6 +1136,12 @@ fn archive_node(archive: &PlannedArchive, built: BuiltArchive) -> ManifestNode {
     );
     if let Some(rule) = &archive.rule {
         node = node.with_rule(rule.clone());
+    }
+    if let Some(run_unit) = &archive.run_unit {
+        node = node.with_run_unit(run_unit.clone());
+    }
+    if let Some(group) = &archive.group {
+        node = node.with_group(group.clone());
     }
     match &archive.entry_base {
         Some(base) => node.with_entry_base(base.clone()),

@@ -68,7 +68,10 @@ fn archive(path: &str, run_unit: Option<&str>, group: Option<&str>, members: &[&
         rule: None,
         run_unit: run_unit.map(Into::into),
         group: group.map(Into::into),
-        entries: members.iter().map(|m| (m.to_string(), m.to_string())).collect(),
+        entries: members
+            .iter()
+            .map(|m| (m.to_string(), m.to_string()))
+            .collect(),
         collision: false,
     }
 }
@@ -92,7 +95,12 @@ fn files_with_one_group_value_are_packed_per_group_and_the_rest_run_level() {
     assert_eq!(
         seen(&plan, &files),
         [
-            archive("S1.zip", None, Some("S1"), &["slides/S1_a.tif", "slides/S1_b.tif"]),
+            archive(
+                "S1.zip",
+                None,
+                Some("S1"),
+                &["slides/S1_a.tif", "slides/S1_b.tif"]
+            ),
             archive("S2.zip", None, Some("S2"), &["slides/S2_a.tif"]),
             archive("_run.zip", None, None, &["notes.txt"]),
         ]
@@ -205,9 +213,16 @@ pattern = '\.tif$'
         seen.iter()
             .map(|s| (s.path.as_str(), s.rule.as_deref(), s.group.as_deref()))
             .collect::<Vec<_>>(),
-        [("S1.zip", Some("images"), Some("S1")), ("S2.zip", Some("images"), Some("S2"))]
+        [
+            ("S1.zip", Some("images"), Some("S1")),
+            ("S2.zip", Some("images"), Some("S2"))
+        ]
     );
-    assert_eq!(plan.as_is, [2], "the upload policy keeps the unmatched file as-is");
+    assert_eq!(
+        plan.as_is,
+        [2],
+        "the upload policy keeps the unmatched file as-is"
+    );
 }
 
 #[test]
@@ -287,6 +302,12 @@ group_pattern = '(?<group>S\d+)'
     let plan = packager.plan(&files, &names);
     let seen = seen(&plan, &files);
     assert_eq!(seen[0].path, "S1/tiles-S1.zip");
-    assert_eq!(seen[0].entries, [("a.jpg".to_owned(), "S1/a.jpg".to_owned())]);
-    assert_eq!((seen[0].run_unit.as_deref(), seen[0].group.as_deref()), (None, None));
+    assert_eq!(
+        seen[0].entries,
+        [("a.jpg".to_owned(), "S1/a.jpg".to_owned())]
+    );
+    assert_eq!(
+        (seen[0].run_unit.as_deref(), seen[0].group.as_deref()),
+        (None, None)
+    );
 }
