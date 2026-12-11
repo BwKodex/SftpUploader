@@ -43,6 +43,14 @@ zeroize = "1"
 gethostname = "1"
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+# Secret Store (docs/spec/state-secrets-config.md). aes-gcm 0.10 / hkdf 0.12
+# stay on the sha2 0.10 line used for hashing.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+hkdf = "0.12"
+getrandom = "0.4"
+whoami = { version = "2", default-features = false, features = ["std"] }
+machine-uid = "0.6"
+rpassword = "7"
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"

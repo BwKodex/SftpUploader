@@ -27,6 +27,16 @@ async-trait.workspace = true
 zeroize.workspace = true
 gethostname.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+getrandom.workspace = true
+whoami.workspace = true
+
+# Machine ID without a subprocess: IOKit's IOPlatformUUID (via gethostuuid) on
+# macOS, the registry MachineGuid on Windows. Linux reads files directly.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+machine-uid.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
