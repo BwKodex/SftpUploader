@@ -1,5 +1,6 @@
 //! Read-only views of the configuration for the shell and the Upload screen,
-//! and the theme setting (`ui.theme`, saved as a User Override).
+//! the theme setting (`ui.theme`) and accepted host keys
+//! (`sftp.host_key_fingerprint`), both saved as User Overrides.
 
 use std::path::Path;
 
@@ -10,12 +11,14 @@ use sftpuploader_core::config::{
 
 use crate::hub::{AppError, AppErrorCode};
 
-/// What the shell needs at start: version and theme.
+/// What the shell and Help need: version, theme and where releases are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     pub version: String,
     pub theme: Theme,
+    /// The project's releases page (no auto-update in v1).
+    pub releases_url: String,
 }
 
 /// The Upload screen's configuration: the Sources to check, the
@@ -72,6 +75,7 @@ pub fn app_info(inputs: &ConfigInputs) -> AppInfo {
     AppInfo {
         version: sftpuploader_engine::TOOL_VERSION.to_owned(),
         theme: loaded.config().map(|c| c.ui.theme).unwrap_or_default(),
+        releases_url: concat!(env!("CARGO_PKG_REPOSITORY"), "/releases").to_owned(),
     }
 }
 
@@ -106,6 +110,18 @@ pub fn set_theme(inputs: &ConfigInputs, theme: Theme) -> Result<(), AppError> {
         ));
     };
     write_override(path, "ui", "theme", theme_name(theme))
+}
+
+/// Saves an accepted host key as `sftp.host_key_fingerprint` in the User
+/// Overrides file: the account's own pin (Settings can move it).
+pub fn save_host_key(inputs: &ConfigInputs, fingerprint: &str) -> Result<(), AppError> {
+    let Some(path) = inputs.user_overrides.as_deref() else {
+        return Err(AppError::new(
+            AppErrorCode::Io,
+            "no per-account folder for User Overrides: set sftp.host_key_fingerprint instead",
+        ));
+    };
+    write_override(path, "sftp", "host_key_fingerprint", fingerprint)
 }
 
 fn theme_name(theme: Theme) -> &'static str {

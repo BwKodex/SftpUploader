@@ -22,6 +22,35 @@ export const commands = {
 	appInfo: (options?: InvokeOptions) => __TAURI_INVOKE<AppInfo>("app_info", undefined, options),
 	/** Saves the theme as the user's `ui.theme`. */
 	setTheme: (theme: Theme, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_theme", { theme }, options),
+	/**
+	 * History's "Retry N failed": a new Run limited to the files that failed
+	 * in Run `run_id`, streamed like `start_run`.
+	 */
+	retryFailed: (runId: string, events: Channel<RunEvent_Serialize>, progress: Channel<ProgressSnapshot_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<string>("retry_failed", { runId, events, progress }, options),
+	/**
+	 * Answers a `hostKeyPrompt` event: accepting saves the key and the Run
+	 * connects; rejecting ends it with exit code 3.
+	 */
+	confirmHostKey: (runId: string, accept: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("confirm_host_key", { runId, accept }, options),
+	/**
+	 * The Run History, newest first (every account's Runs on this Data
+	 * Directory).
+	 */
+	listRuns: (options?: InvokeOptions) => __TAURI_INVOKE<RunSummary_Serialize[]>("list_runs", undefined, options),
+	/** The local per-file Report of one past Run (real paths; stays local). */
+	listRunFiles: (runId: string, options?: InvokeOptions) => __TAURI_INVOKE<RunFileRow_Serialize[]>("list_run_files", { runId }, options),
+	/**
+	 * Asks a running Run to cancel, this window's or another process's.
+	 * False when it is not running.
+	 */
+	requestCancel: (runId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("request_cancel", { runId }, options),
+	/** Writes the latest Dry Run's Plan Summary (masked JSON) to `path`. */
+	exportPlanSummary: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("export_plan_summary", { path }, options),
+	/**
+	 * Restores a Source from downloaded objects and their Manifest (local
+	 * only), one event per file on `events`.
+	 */
+	restore: (request: RestoreRequest, events: Channel<RestoreEvent_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<RestoreReport_Serialize>("restore", { request, events }, options),
 	/** The front end has rendered. Ends the launch smoke test. */
 	appReady: (options?: InvokeOptions) => __TAURI_INVOKE<void>("app_ready", undefined, options),
 };
@@ -102,10 +131,12 @@ export type AppErrorCode =
 /**  This window already has a Run going. */
 "runActive" | "notFound" | "io";
 
-/**  What the shell needs at start: version and theme. */
+/**  What the shell and Help need: version, theme and where releases are. */
 export type AppInfo = {
 	version: string,
 	theme: Theme,
+	/**  The project's releases page (no auto-update in v1). */
+	releasesUrl: string,
 };
 
 /**
@@ -365,6 +396,117 @@ export type ProgressSnapshot_Serialize = {
 	totalSpeed: number | null,
 };
 
+/**  One line of progress, in Manifest order. */
+export type RestoreEvent = RestoreEvent_Serialize | RestoreEvent_Deserialize;
+
+/**  One line of progress, in Manifest order. */
+export type RestoreEvent_Deserialize = 
+/**  The Manifest the restore follows. */
+{ kind: "manifestChosen"; manifest: string; source: string; generatedAt: string; 
+/**
+ *  False when the Manifest lists failed or deferred files: those are
+ *  not on the server and cannot be restored.
+ */
+complete: boolean } | {
+	kind: "item",
+} & RestoreItem_Deserialize;
+
+/**  One line of progress, in Manifest order. */
+export type RestoreEvent_Serialize = 
+/**  The Manifest the restore follows. */
+{ kind: "manifestChosen"; manifest: string; source: string; generatedAt: string; 
+/**
+ *  False when the Manifest lists failed or deferred files: those are
+ *  not on the server and cannot be restored.
+ */
+complete: boolean } | {
+	kind: "item",
+} & RestoreItem_Serialize;
+
+/**  One restored (or not) file. */
+export type RestoreItem = RestoreItem_Serialize | RestoreItem_Deserialize;
+
+/**  One restored (or not) file. */
+export type RestoreItem_Deserialize = {
+	/**
+	 *  Source-relative path (forward slashes): the file restored, or the
+	 *  Archive when the Archive object itself failed.
+	 */
+	path: string,
+	/**  The Archive the file comes from; `None` for a kept file. */
+	archive?: string | null,
+	status: RestoreStatus,
+	reason?: string | null,
+};
+
+/**  One restored (or not) file. */
+export type RestoreItem_Serialize = {
+	/**
+	 *  Source-relative path (forward slashes): the file restored, or the
+	 *  Archive when the Archive object itself failed.
+	 */
+	path: string,
+	/**  The Archive the file comes from; `None` for a kept file. */
+	archive: string | null,
+	status: RestoreStatus,
+	reason: string | null,
+};
+
+/**  The totals and the exit code (as for every command). */
+export type RestoreReport = RestoreReport_Serialize | RestoreReport_Deserialize;
+
+/**  The totals and the exit code (as for every command). */
+export type RestoreReport_Deserialize = {
+	/**  The Manifest followed; `None` when none was found. */
+	manifest?: string | null,
+	restored: number,
+	alreadyPresent: number,
+	verified: number,
+	failed: number,
+	/**  0 all good, 1 some file failed, 2 no usable Manifest or folder. */
+	exitCode: ExitCode,
+	/**  Why the restore could not start (exit 2). */
+	error?: string | null,
+};
+
+/**  The totals and the exit code (as for every command). */
+export type RestoreReport_Serialize = {
+	/**  The Manifest followed; `None` when none was found. */
+	manifest: string | null,
+	restored: number,
+	alreadyPresent: number,
+	verified: number,
+	failed: number,
+	/**  0 all good, 1 some file failed, 2 no usable Manifest or folder. */
+	exitCode: ExitCode,
+	/**  Why the restore could not start (exit 2). */
+	error: string | null,
+};
+
+/**  What to restore, from where, to where. */
+export type RestoreRequest = {
+	/**  The folder of downloaded objects plus the Manifest. */
+	from: string,
+	/**  The folder the Source's files are restored into (created if missing). */
+	to: string,
+	/**  Verify only: read and check every object, write nothing. */
+	dryRun: boolean,
+};
+
+/**
+ *  The outcome of one file of the Source (a kept file or an Archive member),
+ *  or of an Archive object itself when the Archive is unusable or corrupt.
+ */
+export type RestoreStatus = 
+/**  Written to the target. */
+"restored" | 
+/**  An identical file was already at the target; nothing written. */
+"alreadyPresent" | 
+/**  Dry Run: the object checks out and the file would be restored. */
+"verified" | 
+/**  Not restored; see the reason. */
+"failed";
+
 /**  Where the policy sends default-routed files. */
 export type RoutedTo = "asIs" | "archive";
 
@@ -434,7 +576,16 @@ path: string; members: number; bytes: number } |
  *  The session's key exchange, once connected. `post_quantum` is false
  *  for a classical exchange (see `sftp.key_exchange`).
  */
-{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source?: string | null; message: string } | 
+{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | 
+/**
+ *  No host key is pinned and the server presented this one: the Run
+ *  waits for the surface's decider (see [`crate::host_key`]).
+ */
+{ kind: "hostKeyPrompt"; host: string; port: number; 
+/**  `SHA256:<base64>`: the form that is pinned when accepted. */
+sha256: string; md5: string } | 
+/**  The answer to the [`RunEvent::HostKeyPrompt`] before it. */
+{ kind: "hostKeyDecided"; accepted: boolean } | { kind: "warning"; source?: string | null; message: string } | 
 /**
  *  Dry Run: one Source's per-file Report, with real paths. Local only:
  *  never export it; the Plan Summary is what may leave the machine.
@@ -466,7 +617,16 @@ path: string; members: number; bytes: number } |
  *  The session's key exchange, once connected. `post_quantum` is false
  *  for a classical exchange (see `sftp.key_exchange`).
  */
-{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source: string | null; message: string } | 
+{ kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | 
+/**
+ *  No host key is pinned and the server presented this one: the Run
+ *  waits for the surface's decider (see [`crate::host_key`]).
+ */
+{ kind: "hostKeyPrompt"; host: string; port: number; 
+/**  `SHA256:<base64>`: the form that is pinned when accepted. */
+sha256: string; md5: string } | 
+/**  The answer to the [`RunEvent::HostKeyPrompt`] before it. */
+{ kind: "hostKeyDecided"; accepted: boolean } | { kind: "warning"; source: string | null; message: string } | 
 /**
  *  Dry Run: one Source's per-file Report, with real paths. Local only:
  *  never export it; the Plan Summary is what may leave the machine.
@@ -474,6 +634,38 @@ path: string; members: number; bytes: number } |
 { kind: "sourcePlanned"; source: string; files: PlannedFile_Serialize[] } | 
 /**  Dry Run: the masked Plan Summary of every planned Source. */
 { kind: "planSummary"; summary: PlanSummary_Serialize } | { kind: "finished"; result: RunResult_Serialize };
+
+/**
+ *  One file's outcome in one Run: a line of the local Report (real paths;
+ *  never exported). Skipped files have no line.
+ */
+export type RunFileRow = RunFileRow_Serialize | RunFileRow_Deserialize;
+
+/**
+ *  One file's outcome in one Run: a line of the local Report (real paths;
+ *  never exported). Skipped files have no line.
+ */
+export type RunFileRow_Deserialize = {
+	source: string,
+	/**  Source-relative path of the file or Archive. */
+	path: string,
+	outcome: FileOutcome,
+	reason?: string | null,
+	bytesSent?: number | null,
+};
+
+/**
+ *  One file's outcome in one Run: a line of the local Report (real paths;
+ *  never exported). Skipped files have no line.
+ */
+export type RunFileRow_Serialize = {
+	source: string,
+	/**  Source-relative path of the file or Archive. */
+	path: string,
+	outcome: FileOutcome,
+	reason: string | null,
+	bytesSent: number | null,
+};
 
 /**
  *  Dry Run, Scan and Retry are modes of a Run. `Scan` is not implemented
@@ -517,6 +709,49 @@ export type RunResult_Serialize = {
 	totals: Totals,
 	startedAt: string,
 	finishedAt: string,
+};
+
+export type RunState = "running" | "finished" | 
+/**  Its process stopped without finishing (crash, power loss). */
+"abandoned";
+
+/**  One Run in the History list. */
+export type RunSummary = RunSummary_Serialize | RunSummary_Deserialize;
+
+/**  One Run in the History list. */
+export type RunSummary_Deserialize = {
+	runId: string,
+	/**  `upload`, `retry`, `scan` (Dry Runs are not recorded). */
+	mode: string,
+	retryOf?: string | null,
+	/**  The account that started it. */
+	startedBy: string,
+	machine: string,
+	/**  RFC 3339. */
+	startedAt: string,
+	finishedAt?: string | null,
+	state: RunState,
+	/**  `None` while running or when the Run was abandoned. */
+	exitCode?: ExitCode | null,
+	totals: Totals,
+};
+
+/**  One Run in the History list. */
+export type RunSummary_Serialize = {
+	runId: string,
+	/**  `upload`, `retry`, `scan` (Dry Runs are not recorded). */
+	mode: string,
+	retryOf: string | null,
+	/**  The account that started it. */
+	startedBy: string,
+	machine: string,
+	/**  RFC 3339. */
+	startedAt: string,
+	finishedAt: string | null,
+	state: RunState,
+	/**  `None` while running or when the Run was abandoned. */
+	exitCode: ExitCode | null,
+	totals: Totals,
 };
 
 /**  How bad a [`Problem`] is. Errors stop a Run (exit 2); warnings do not. */

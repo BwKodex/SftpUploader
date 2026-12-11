@@ -73,3 +73,16 @@ fn the_theme_is_dark_by_default_and_a_saved_choice_persists_as_a_user_override()
         "other overrides kept: {text}"
     );
 }
+
+#[test]
+fn help_gets_the_version_and_the_releases_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let info = app_info(&inputs(&config, &dir.path().join("user.toml")));
+
+    assert_eq!(info.version, sftpuploader_engine::TOOL_VERSION);
+    assert_eq!(
+        info.releases_url,
+        "https://github.com/BwKodex/SftpUploader/releases"
+    );
+}
