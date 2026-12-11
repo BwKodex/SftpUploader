@@ -373,7 +373,7 @@ impl Run {
                 },
             );
         }
-        let attempts = 1;
+        let attempts = self.config.retry.max_attempts.max(1);
         let mut attempt = 1;
         loop {
             let acked = Arc::new(AckedBytes::new());

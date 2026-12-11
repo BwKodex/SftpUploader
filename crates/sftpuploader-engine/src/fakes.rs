@@ -41,6 +41,8 @@ struct RemoteState {
     objects: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
     fail_uploads: HashMap<String, String>,
+    flaky_uploads: HashMap<String, (usize, String)>,
+    upload_attempts: HashMap<String, usize>,
     corrupt_uploads: HashMap<String, Vec<u8>>,
     write_only: bool,
     read_attempts: usize,
@@ -79,6 +81,8 @@ impl FakeRemote {
                 objects: BTreeMap::new(),
                 dirs,
                 fail_uploads: HashMap::new(),
+                flaky_uploads: HashMap::new(),
+                upload_attempts: HashMap::new(),
                 corrupt_uploads: HashMap::new(),
                 write_only: false,
                 read_attempts: 0,
@@ -100,6 +104,23 @@ impl FakeRemote {
         lock(&self.state)
             .fail_uploads
             .insert(path.to_string(), reason.to_string());
+    }
+
+    /// The next `times` uploads whose final object would be `path` fail
+    /// with a transient `Failed(reason)` (a dropped connection, say).
+    pub fn fail_uploads_transiently(&self, path: &str, times: usize, reason: &str) {
+        lock(&self.state)
+            .flaky_uploads
+            .insert(path.to_string(), (times, reason.to_string()));
+    }
+
+    /// How many uploads were attempted whose final object would be `path`.
+    pub fn upload_attempts(&self, path: &str) -> usize {
+        lock(&self.state)
+            .upload_attempts
+            .get(path)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Uploads whose final object would be `path` (directly or through
@@ -267,10 +288,17 @@ impl RemoteSession for FakeSession {
         acked: &AckedBytes,
     ) -> Result<(), RemoteError> {
         let (chunk, delay) = {
-            let state = lock(&self.state);
-            let target = path.strip_suffix(".part").unwrap_or(path);
-            if let Some(reason) = state.fail_uploads.get(target) {
+            let mut state = lock(&self.state);
+            let target = path.strip_suffix(".part").unwrap_or(path).to_string();
+            *state.upload_attempts.entry(target.clone()).or_default() += 1;
+            if let Some(reason) = state.fail_uploads.get(&target) {
                 return Err(RemoteError::denied(reason.clone()));
+            }
+            if let Some((times, reason)) = state.flaky_uploads.get_mut(&target)
+                && *times > 0
+            {
+                *times -= 1;
+                return Err(RemoteError::failed(reason.clone()));
             }
             if !state.dirs.contains(parent_of(path)) {
                 return Err(RemoteError::not_found(format!(

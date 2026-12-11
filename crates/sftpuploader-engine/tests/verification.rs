@@ -121,7 +121,8 @@ async fn verification_off_reads_nothing_back() {
     assert!(remote.verified_paths().is_empty());
 }
 
-#[tokio::test]
+// Paused time: a mismatch is attempted again after the retry delays.
+#[tokio::test(start_paused = true)]
 async fn a_size_mismatch_fails_the_file_and_never_publishes_it() {
     let remote = FakeRemote::new();
     remote.corrupt_uploads_to("/upload/alpha/hello.txt", b"hello");
@@ -138,7 +139,8 @@ async fn a_size_mismatch_fails_the_file_and_never_publishes_it() {
     assert_eq!(remote.object("/upload/alpha/hello.txt"), None);
 }
 
-#[tokio::test]
+// Paused time: a mismatch is attempted again after the retry delays.
+#[tokio::test(start_paused = true)]
 async fn hash_and_read_back_catch_a_same_size_corruption_that_size_misses() {
     let corrupt = b"HELLO WORLD";
     for (level, caught) in [("size", false), ("hash", true), ("read_back", true)] {
