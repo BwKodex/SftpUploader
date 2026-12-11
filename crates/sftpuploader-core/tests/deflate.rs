@@ -174,11 +174,17 @@ fn the_encoder_is_pinned_to_the_locked_crate_version() {
     assert_eq!(DEFLATE_ENCODER.level, 6);
     let lock =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")).unwrap();
-    let locked = lock
+    // Other crates (the Tauri app's image stack) may lock another
+    // miniz_oxide too; the encoder's pinned version must be one of them.
+    let locked: Vec<String> = lock
         .split("[[package]]")
-        .find(|p| p.contains("name = \"miniz_oxide\""))
-        .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = ")))
+        .filter(|p| p.contains("name = \"miniz_oxide\""))
+        .filter_map(|p| p.lines().find_map(|l| l.strip_prefix("version = ")))
         .map(|v| v.trim_matches('"').to_owned())
-        .expect("miniz_oxide in Cargo.lock");
-    assert_eq!(DEFLATE_ENCODER.version, locked);
+        .collect();
+    assert!(
+        locked.contains(&DEFLATE_ENCODER.version.to_owned()),
+        "encoder {} not in Cargo.lock {locked:?}",
+        DEFLATE_ENCODER.version
+    );
 }

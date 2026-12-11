@@ -13,6 +13,8 @@ default = []
 # Test tiers, off by default (docs/spec/delivery.md).
 container-tests = []
 scale-tests = []
+# Derive `specta::Type` on the types the GUI receives (src-tauri only).
+specta = ["dep:specta"]
 
 [dependencies]
 serde.workspace = true
@@ -28,6 +30,7 @@ miniz_oxide.workspace = true
 zip.workspace = true
 # Only to give zip's deflate reader its pure-Rust backend.
 flate2.workspace = true
+specta = { workspace = true, optional = true }
 
 [dev-dependencies]
 jsonschema.workspace = true

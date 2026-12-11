@@ -73,6 +73,11 @@ nix = { version = "0.32", default-features = false, features = ["user", "fs"] }
 rusty-s3 = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 futures-util = { version = "0.3", default-features = false }
+# GUI contract: Rust types exported to TypeScript (docs/spec/ui.md). Specta
+# v2 is a release candidate, so it is pinned exactly; the core and engine
+# derive `specta::Type` only behind their `specta` feature, which only the
+# Tauri app enables.
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
 # Zip reader for restore (core); also the standard reader in the zip tests.
 # deflate-flate2 on flate2's pure-Rust backend reads compressed members.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

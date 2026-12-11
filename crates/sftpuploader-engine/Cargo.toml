@@ -13,6 +13,8 @@ default = []
 # Test tiers, off by default (docs/spec/delivery.md).
 container-tests = ["sftpuploader-core/container-tests"]
 scale-tests = ["sftpuploader-core/scale-tests"]
+# Derive `specta::Type` on the types the GUI receives (src-tauri only).
+specta = ["dep:specta", "sftpuploader-core/specta"]
 
 [dependencies]
 sftpuploader-core.workspace = true
@@ -42,6 +44,7 @@ aes-gcm.workspace = true
 hkdf.workspace = true
 getrandom.workspace = true
 whoami.workspace = true
+specta = { workspace = true, optional = true, features = ["uuid1", "time03"] }
 
 # Machine ID without a subprocess: IOKit's IOPlatformUUID (via gethostuuid) on
 # macOS, the registry MachineGuid on Windows. Linux reads files directly.
