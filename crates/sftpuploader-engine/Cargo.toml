@@ -13,6 +13,8 @@ default = []
 # Test tiers, off by default (docs/spec/delivery.md).
 container-tests = ["sftpuploader-core/container-tests"]
 scale-tests = ["sftpuploader-core/scale-tests"]
+# Derive `specta::Type` on the types the GUI receives (src-tauri only).
+specta = ["dep:specta", "sftpuploader-core/specta"]
 
 [dependencies]
 sftpuploader-core.workspace = true
@@ -22,7 +24,7 @@ hex.workspace = true
 time.workspace = true
 uuid.workspace = true
 tokio.workspace = true
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io", "io-util"] }
 async-trait.workspace = true
 zeroize.workspace = true
 gethostname.workspace = true
@@ -42,6 +44,7 @@ aes-gcm.workspace = true
 hkdf.workspace = true
 getrandom.workspace = true
 whoami.workspace = true
+specta = { workspace = true, optional = true, features = ["uuid1", "time03"] }
 
 # Machine ID without a subprocess: IOKit's IOPlatformUUID (via gethostuuid) on
 # macOS, the registry MachineGuid on Windows. Linux reads files directly.
@@ -55,6 +58,7 @@ nix.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
 tempfile.workspace = true
+peak_alloc.workspace = true
 zip = { workspace = true, features = ["deflate-flate2"] }
 flate2 = { workspace = true, features = ["rust_backend"] }
 tokio = { workspace = true, features = ["test-util"] }

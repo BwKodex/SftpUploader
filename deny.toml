@@ -34,6 +34,30 @@ unused-allowed-license = "allow"
 crate = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
+# The Tauri app (src-tauri) pulls in a few MPL-2.0 crates: CSS parsing in
+# tauri-utils (through dom_query) and option-ext (through dirs). MPL-2.0 is
+# file-level copyleft: shipping them unmodified in an MIT binary is fine.
+# Allowed for these crates only.
+[[licenses.exceptions]]
+crate = "cssparser"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "cssparser-macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "dtoa-short"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "selectors"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "option-ext"
+allow = ["MPL-2.0"]
+
 [licenses.private]
 # Workspace crates are not published.
 ignore = true

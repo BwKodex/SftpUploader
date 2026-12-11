@@ -1,9 +1,6 @@
-//! Placeholder for the Tauri desktop app. The real shell (Tauri 2 + React)
-//! replaces this; until then it only reports the version it would ship as.
+// No console window behind the app on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    println!(
-        "SftpUploader app placeholder {}",
-        sftpuploader_engine::TOOL_VERSION
-    );
+    sftpuploader_app::run();
 }
