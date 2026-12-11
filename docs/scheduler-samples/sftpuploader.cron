@@ -1,0 +1,14 @@
+# SftpUploader: cron sample (Linux and macOS). See docs/scheduling.md.
+# Install as the account that runs uploads:  crontab -e  (paste the lines below)
+# That account must be in the Data Directory's group (sftpuploader --init-data-dir).
+# The Run uses the default Data Directory; add --data-dir <path> for another one.
+# stdout (the summary line) and stderr are discarded: the log file of the
+# account keeps the whole Run, and Run History shows it in the GUI.
+# Exit 4 means another Run held the run lock and this slot was skipped.
+#
+# Secrets: the environment wins over the Secret Store; a _FILE variable names
+# a file that holds the value. Uncomment to use one:
+#SFTPUPLOADER_SFTP_PASSWORD_FILE=/etc/sftpuploader/sftp-password
+#
+# minute hour day-of-month month day-of-week  command
+0 2 * * * /usr/local/bin/sftpuploader --headless >/dev/null 2>&1

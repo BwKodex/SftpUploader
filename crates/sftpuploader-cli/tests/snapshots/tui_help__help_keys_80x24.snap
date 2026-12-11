@@ -1,0 +1,28 @@
+---
+source: crates/sftpuploader-cli/tests/tui_help.rs
+expression: "f.screen(80, 24)"
+---
+ F9 Upload   F10 History   F11 Settings   F12 Help                 SftpUploader 
+┌ Topics ────────────┐┌ Keys ──────────────────────────────────────────────────┐
+│Keys                ││Everywhere                                              │
+│Upload and packaging││  F9-F12     Upload, History, Settings, Help            │
+│Plan Summary        ││  ^Q         quit (asks first during a Run)             │
+│History             ││  ?          help for what is shown or selected         │
+│Scheduling          ││                                                        │
+│First launch        ││Upload                                                  │
+│About               ││  R          run                                        │
+│                    ││  D          dry run                                    │
+│                    ││  S          scan                                       │
+│                    ││  X          cancel                                     │
+│                    ││  T          retry                                      │
+│                    ││  P          plan                                       │
+│                    ││  E          export plan                                │
+│                    ││  1-4        filter                                     │
+│                    ││  Space      source                                     │
+│                    ││  L          log                                        │
+│                    ││  Enter      expand/collapse                            │
+│                    ││  End        follow log                                 │
+│                    ││                                                        │
+│                    ││History                                                 │
+└────────────────────┘└────────────────────────────────────────────────────────┘
+^Q quit  ? help  Up/Down topic  PgUp/PgDn scroll

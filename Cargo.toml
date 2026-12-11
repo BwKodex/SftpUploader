@@ -1,0 +1,115 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sftpuploader-core",
+    "crates/sftpuploader-engine",
+    "crates/sftpuploader-cli",
+    "src-tauri",
+]
+# The Tauri app is left out of the default members so a plain `cargo build`,
+# `cargo test` or `cargo clippy` (no `--workspace`) never needs a front end or
+# Tauri's system libraries. CI uses the default members.
+default-members = [
+    "crates/sftpuploader-core",
+    "crates/sftpuploader-engine",
+    "crates/sftpuploader-cli",
+]
+
+[workspace.package]
+# The single source of the tool version: CalVer YYYY.M.MICRO, month unpadded.
+# It feeds `sftpuploader --version`, the Manifest `toolVersion` and the Tauri
+# app version. crates/sftpuploader-cli/tests/version.rs fails on disagreement.
+version = "2026.12.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/BwKodex/SftpUploader"
+publish = false
+
+[workspace.dependencies]
+sftpuploader-core = { path = "crates/sftpuploader-core" }
+sftpuploader-engine = { path = "crates/sftpuploader-engine" }
+toml = "0.9"
+toml_edit = "0.25"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
+tokio-util = "0.7"
+async-trait = "0.1"
+zeroize = "1"
+gethostname = "1"
+# Free space on the Staging volume (`archive.min_free_space_bytes`).
+fs4 = { version = "1", default-features = false }
+crc32fast = "1.5"
+regex = "1"
+# The pinned deflate encoder for opt-in compression (docs/spec/packaging.md):
+# an upgrade changes compressed Archive bytes, so it is exact and deliberate
+# (core/tests/deflate.rs pins the bytes and the version).
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+# SFTP stack, pinned exactly (docs/spec/sftp-and-security.md): russh-sftp 4.0
+# is new, so upgrades are deliberate and re-run the container tier.
+russh = "=0.66.1"
+russh-sftp = "=4.0.0"
+# Legacy PEM key decryption and MD5 host-key fingerprints (the versions russh
+# already pulls in).
+aes = "0.9"
+cbc = { version = "0.2", features = ["block-padding"] }
+des = "0.9"
+md5 = "0.8"
+data-encoding = "2"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+# Secret Store (docs/spec/state-secrets-config.md). aes-gcm 0.10 / hkdf 0.12
+# stay on the sha2 0.10 line used for hashing.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+hkdf = "0.12"
+getrandom = "0.4"
+whoami = { version = "2", default-features = false, features = ["std"] }
+machine-uid = "0.6"
+rpassword = "7"
+nix = { version = "0.32", default-features = false, features = ["user", "fs"] }
+# S3 Source: rusty-s3 signs requests (sans-IO), reqwest sends them over
+# rustls with aws-lc-rs (already in the tree through russh).
+rusty-s3 = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+futures-util = { version = "0.3", default-features = false }
+# GUI contract: Rust types exported to TypeScript (docs/spec/ui.md). Specta
+# v2 is a release candidate, so it is pinned exactly; the core and engine
+# derive `specta::Type` only behind their `specta` feature, which only the
+# Tauri app enables.
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
+# Zip reader for restore (core); also the standard reader in the zip tests.
+# deflate-flate2 on flate2's pure-Rust backend reads compressed members.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# Terminal UI (docs/spec/ui.md): ratatui on crossterm 0.29 (re-exported as
+# `ratatui::crossterm`, so the two never disagree on versions).
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
+# Logging (docs/spec/delivery.md): our own layer on the registry; the
+# `log` bridge carries russh's records into the same sinks.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "env-filter"] }
+tracing-log = { version = "0.2", default-features = false, features = ["std", "log-tracer"] }
+# Test-only
+insta = "1"
+portable-pty = "0.9"
+jsonschema = { version = "0.30", default-features = false }
+tempfile = "3"
+# Scale tier: a counting global allocator (peak and current heap), so the
+# tests themselves need no unsafe code.
+peak_alloc = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# The zip writer's CRC-32 runs over every Archive byte; keep it fast in test
+# builds too (the Zip64 tests stream more than 4 GiB).
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

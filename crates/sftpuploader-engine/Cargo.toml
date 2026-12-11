@@ -1,0 +1,80 @@
+[package]
+name = "sftpuploader-engine"
+description = "Async orchestration and adapters for SftpUploader: SFTP, Sources, Upload State, Secret Store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test tiers, off by default (docs/spec/delivery.md).
+container-tests = ["sftpuploader-core/container-tests"]
+scale-tests = ["sftpuploader-core/scale-tests"]
+# Derive `specta::Type` on the types the GUI receives (src-tauri only).
+specta = ["dep:specta", "sftpuploader-core/specta"]
+# The in-memory fakes of the four seams (`fakes`), for the tests of this
+# crate and of the crates above it. Never in a release build.
+test-support = []
+
+[dependencies]
+sftpuploader-core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+hex.workspace = true
+time = { workspace = true, features = ["local-offset"] }
+uuid.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io", "io-util"] }
+async-trait.workspace = true
+zeroize.workspace = true
+gethostname.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+aes.workspace = true
+cbc.workspace = true
+des.workspace = true
+md5.workspace = true
+data-encoding.workspace = true
+rusqlite.workspace = true
+rusty-s3.workspace = true
+reqwest.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+getrandom.workspace = true
+whoami.workspace = true
+specta = { workspace = true, optional = true, features = ["uuid1", "time03"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-log.workspace = true
+regex.workspace = true
+fs4.workspace = true
+
+# Machine ID without a subprocess: IOKit's IOPlatformUUID (via gethostuuid) on
+# macOS, the registry MachineGuid on Windows. Linux reads files directly.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+machine-uid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+# This crate's own integration tests use the fakes.
+sftpuploader-engine = { path = ".", features = ["test-support"] }
+serde_json.workspace = true
+jsonschema.workspace = true
+tempfile.workspace = true
+peak_alloc.workspace = true
+zip = { workspace = true, features = ["deflate-flate2"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true
+
+[lints]
+workspace = true

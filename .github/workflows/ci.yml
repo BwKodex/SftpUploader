@@ -1,0 +1,196 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+# The Rust toolchain comes from rust-toolchain.toml (pinned); every cargo
+# command uses --locked so Cargo.lock is authoritative. Commands run on the
+# workspace default members, which leave out the Tauri app (src-tauri): its
+# build needs a front end and system libraries, so it has its own jobs
+# (frontend, gui) at the end.
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  test:
+    name: Clippy and tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+          - name: macos-arm64
+            os: macos-15
+          - name: windows-x64
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy with the test-tier features
+        run: cargo clippy --locked --all-targets --features container-tests,scale-tests -- -D warnings
+      - name: Version consistency check
+        run: cargo test --locked -p sftpuploader-cli --test version
+      - name: Default test tier
+        run: cargo nextest run --locked --no-fail-fast
+
+  container:
+    name: Container tier (linux-x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The digest-pinned OpenSSH image named in the test fixture
+      # (crates/sftpuploader-engine/tests/support/sftp_server.rs), pulled
+      # separately so a registry problem shows as such. GitHub sets CI, so a
+      # missing Docker fails the tests instead of skipping them.
+      - name: Pull the SFTP test server image
+        run: |
+          docker pull "$(grep -oE '[a-z0-9./_-]+@sha256:[0-9a-f]{64}' crates/sftpuploader-engine/tests/support/sftp_server.rs | head -n1)"
+      # The digest-pinned MinIO image for the S3 Source tests
+      # (crates/sftpuploader-engine/tests/support/s3_server.rs).
+      - name: Pull the S3 test server image
+        run: |
+          docker pull "$(grep -oE '[a-z0-9./_-]+@sha256:[0-9a-f]{64}' crates/sftpuploader-engine/tests/support/s3_server.rs | head -n1)"
+      - name: Container tests
+        run: cargo nextest run --locked --features container-tests -E 'binary(~container)'
+
+  deny:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check
+
+  # The React front end (gui/): types, component tests over the mocked IPC
+  # (Vitest) and browser tests of key flows over the same mock (Playwright).
+  frontend:
+    name: Front end (linux-x64)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: gui/.nvmrc
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Component tests
+        run: npm test
+      - name: Install the Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: Browser tests
+        run: npm run test:e2e
+
+  # The Tauri app: clippy, its Rust tests (run hub, generated TypeScript
+  # bindings up to date), a debug build and a launch smoke test (the app
+  # exits 0 once the front end has rendered). Linux on every pull request;
+  # macOS and Windows on pushes to main and manual runs.
+  gui:
+    name: GUI build and launch smoke (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"name":"linux-x64","os":"ubuntu-24.04"}]' || '[{"name":"linux-x64","os":"ubuntu-24.04"},{"name":"macos-arm64","os":"macos-15"},{"name":"windows-x64","os":"windows-2022"}]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: gui/.nvmrc
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install front-end dependencies
+        working-directory: gui
+        run: npm ci
+      # tauri.conf.json names icons/*; they are generated from assets/icon.
+      - name: Application icons from assets/icon
+        working-directory: gui
+        run: npm run icons
+      - name: Build the front end
+        working-directory: gui
+        run: npm run build
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked -p sftpuploader-app --all-targets -- -D warnings
+      - name: Tests (run hub, bindings up to date)
+        run: cargo test --locked -p sftpuploader-app
+      - name: Debug build of the app
+        working-directory: gui
+        run: npm run app:build
+      - name: Launch smoke test
+        shell: bash
+        run: |
+          app=target/debug/sftpuploader-app
+          if [ "$RUNNER_OS" = "Windows" ]; then app="$app.exe"; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a "$app" --smoke-test
+          else
+            "$app" --smoke-test
+          fi

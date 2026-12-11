@@ -25,6 +25,8 @@ Setting `sftp.key_exchange`:
 - `require`: offer only hybrids (`Preferred::POST_QUANTUM`); against a server without one the connection fails (exit 3).
 - `classical`: do not offer hybrids (escape hatch for servers that mishandle large key-exchange messages).
 
+Every Run that connects emits a `kexNegotiated` event (algorithm, whether it is post-quantum); the CLI logs it to stderr. Under `require` the key-exchange completion hook also refuses a classical result, at the first exchange (before authentication) and at every rekey (see risks-and-adrs.md, item 2).
+
 OpenSSH 9.0+ defaults to a sntrup hybrid, 9.9 added ML-KEM, 10.0 made it default-first, 10.1 warns on non-PQ sessions. The AES-256-GCM / HKDF-SHA-512 Secret Store needs no change for post-quantum safety; the real exposure is the key exchange.
 
 ## Host keys

@@ -1,0 +1,41 @@
+[package]
+name = "sftpuploader-core"
+description = "Pure logic for SftpUploader: rules, Archive planning, zip writing, Manifest, config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test tiers, off by default (docs/spec/delivery.md).
+container-tests = []
+scale-tests = []
+# Derive `specta::Type` on the types the GUI receives (src-tauri only).
+specta = ["dep:specta"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+sha2.workspace = true
+hex.workspace = true
+time.workspace = true
+uuid.workspace = true
+crc32fast.workspace = true
+regex.workspace = true
+miniz_oxide.workspace = true
+zip.workspace = true
+# Only to give zip's deflate reader its pure-Rust backend.
+flate2.workspace = true
+specta = { workspace = true, optional = true }
+
+[dev-dependencies]
+jsonschema.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

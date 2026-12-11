@@ -101,7 +101,7 @@ The reason a file is Skipped because it was modified more recently than the conf
 _Avoid_: Locked file, in-use file
 
 **Post-upload Move**:
-An opt-in step that moves a Source's files out of the Source once their final outcome is known: to one location after success and another after failure, so a recurring Run finds only new data. Never overwrites, and never removes a file before its copy is checked.
+An opt-in step that moves a Source's files out of the Source once their final outcome is known: to one location after success and another after failure, so a recurring Run finds only new data. Never overwrites, and never removes a file before its copy is checked. Plain files only: Archive members stay, because the Archive is rebuilt from them on every Run.
 _Avoid_: Cleanup, archive-after-upload, delete after upload
 
 **Moved Away**:
@@ -119,6 +119,10 @@ _Avoid_: Target, endpoint
 **Upload State**:
 The durable, machine-wide record shared by all users of a machine: the latest known state of every uploaded file and Archive, plus the history of every Run. Used to skip unchanged files and retry failed ones; losing it costs a full re-upload, not correctness.
 _Avoid_: Cache, checkpoint
+
+**Missing**:
+An Upload State entry whose file or Archive is no longer in its Source's listing. Forgotten after `state.missing_retention_days`; a file that comes back before that is not uploaded again unless it changed.
+_Avoid_: Deleted, orphan
 
 **Data Directory**:
 The machine-wide folder holding the Upload State, Staging Areas, logs, Reports and the lock. Created once by an administrator, who grants access to a shared group of accounts; everything inside is readable and writable by that group only.

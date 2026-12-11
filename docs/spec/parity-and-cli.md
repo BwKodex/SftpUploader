@@ -74,7 +74,7 @@ TOML keys are `snake_case`. Environment variable = `SFTPUPLOADER_` + key path up
 | `group_pattern`, `run_pattern` (new) | regex with `(?<group>…)` / `(?<run>…)` | none |
 | `scan.min_file_age_seconds` | int, overrides global | global |
 | `scan.modified_before` | timestamp | none |
-| `after_upload.on_success`, `.on_failure` | `{ action = "none"\|"move", path, bucket, prefix }` | `none` |
+| `after_upload.on_success`, `.on_failure` | `{ action = "none"\|"move", path, bucket, prefix }` | `none` (Directory Sources move to `path`, S3 Sources to `prefix` in `bucket`, default the Source's own; never inside the Source) |
 
 S3 secrets are supplied per Source by the Secret Store or environment (names below).
 
