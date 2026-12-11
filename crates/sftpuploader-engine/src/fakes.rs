@@ -126,6 +126,11 @@ impl FakeRemote {
         lock(&self.state).verified.clone()
     }
 
+    /// Undoes [`fail_uploads_to`](Self::fail_uploads_to) for `path`.
+    pub fn stop_failing_uploads_to(&self, path: &str) {
+        lock(&self.state).fail_uploads.remove(path);
+    }
+
     /// Every `connect` fails with `reason`.
     pub fn refuse_connections(&self, reason: &str) {
         lock(&self.state).refuse = Some(reason.to_string());

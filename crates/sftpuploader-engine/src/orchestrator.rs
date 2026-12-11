@@ -34,8 +34,8 @@ use crate::meter::Meter;
 use crate::remote::RemoteErrorKind;
 use crate::remote::{AckedBytes, RemoteError, RemoteSession, is_post_quantum_kex};
 use crate::run::{
-    EngineDeps, Phase, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest, RunResult,
-    SourceSelection, Totals,
+    EngineDeps, HistoryError, Phase, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest,
+    RunResult, SourceSelection, Totals, failed_files_of,
 };
 use crate::source::{Source, SourceFile};
 use crate::state::{
@@ -78,7 +78,22 @@ struct Run {
     watch: Option<tokio::task::JoinHandle<()>>,
     /// The compiled packaging rules of each selected Source, by name.
     packagers: HashMap<String, Packager>,
+    /// What a Retry repeats; `None` for other modes.
+    retry: Option<Retry>,
 }
+
+/// The past Run a Retry repeats.
+struct Retry {
+    of: RunId,
+    /// Its start: names Archives (`{date}`) as that Run did.
+    started_at: OffsetDateTime,
+    /// Its failed paths (files and Archives), by Source.
+    failed: HashMap<String, HashSet<String>>,
+}
+
+/// Why a file in a Retry's Manifest is not on the server in its newest
+/// version: it changed, but did not fail in the Run being retried.
+const NOT_RETRIED: &str = "changed, but not part of this retry";
 
 /// What the plan decided for one listed file.
 enum Plan {
@@ -106,6 +121,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         leftovers: Vec::new(),
         watch: None,
         packagers: HashMap::new(),
+        retry: None,
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -370,6 +386,10 @@ impl Run {
     async fn execute(&mut self, selection: &SourceSelection) -> Result<(), Stop> {
         let kind = match self.mode {
             RunMode::Upload => RunKind::Run,
+            RunMode::Retry { retry_of } => {
+                self.retry = Some(self.load_retry(retry_of).await?);
+                RunKind::Retry
+            }
             ref other => {
                 self.warn(None, format!("run mode {other:?} is not supported yet"));
                 return Err(Stop::Exit(ExitCode::ConfigError));
@@ -378,6 +398,7 @@ impl Run {
 
         // Configuration problems surface before anything connects.
         let selected = self.selected_sources(selection)?;
+        let selected = self.retried_sources(selection, selected)?;
         for config in &selected {
             let packager = Packager::compile(&self.config, config).map_err(|e| {
                 self.warn(Some(&config.name), e.to_string());
@@ -445,6 +466,86 @@ impl Run {
         }
     }
 
+    /// Reads the failed files of the Run a Retry repeats. No Upload State, an
+    /// unknown Run or one without failures is a configuration error.
+    async fn load_retry(&self, retry_of: RunId) -> Result<Retry, Stop> {
+        let loaded = match self.state.clone() {
+            None => Err(HistoryError::NoState),
+            Some(state) => tokio::task::spawn_blocking(move || failed_files_of(&state, retry_of))
+                .await
+                .unwrap_or_else(|e| Err(StateError::Database(e.to_string()).into())),
+        };
+        let (run, files) = loaded.map_err(|e| {
+            self.warn(None, e.to_string());
+            Stop::Exit(ExitCode::ConfigError)
+        })?;
+        let mut failed: HashMap<String, HashSet<String>> = HashMap::new();
+        for file in files {
+            failed
+                .entry(file.source)
+                .or_default()
+                .insert(file.relative_path);
+        }
+        Ok(Retry {
+            of: retry_of,
+            started_at: run.started_at,
+            failed,
+        })
+    }
+
+    /// A Retry covers the Sources with failed files: all of them, or those
+    /// of `selection` when it names Sources.
+    fn retried_sources(
+        &self,
+        selection: &SourceSelection,
+        selected: Vec<SourceConfig>,
+    ) -> Result<Vec<SourceConfig>, Stop> {
+        let Some(retry) = &self.retry else {
+            return Ok(selected);
+        };
+        let retried: Vec<SourceConfig> = match selection {
+            SourceSelection::All => {
+                let mut gone: Vec<&String> = retry
+                    .failed
+                    .keys()
+                    .filter(|name| !self.config.source.iter().any(|s| &s.name == *name))
+                    .collect();
+                gone.sort();
+                for name in gone {
+                    self.warn(
+                        Some(name),
+                        format!(
+                            "the Source '{name}' of Run {} is no longer configured; its \
+                             failed files are not retried",
+                            retry.of
+                        ),
+                    );
+                }
+                self.config
+                    .source
+                    .iter()
+                    .filter(|s| retry.failed.contains_key(&s.name))
+                    .cloned()
+                    .collect()
+            }
+            SourceSelection::Only(_) => selected
+                .into_iter()
+                .filter(|s| retry.failed.contains_key(&s.name))
+                .collect(),
+        };
+        if retried.is_empty() {
+            self.warn(
+                None,
+                format!(
+                    "Run {} has no failed files in the selected Sources",
+                    retry.of
+                ),
+            );
+            return Err(Stop::Exit(ExitCode::ConfigError));
+        }
+        Ok(retried)
+    }
+
     async fn upload_source(
         &mut self,
         config: &SourceConfig,
@@ -468,15 +569,24 @@ impl Run {
 
         let remote_dir = self.config.remote_path_of(config);
         let packaging = self.archive_plan(name, &files);
-        for &index in &packaging.ignored {
-            self.emit(RunEvent::FileOutcome {
-                source: name.to_owned(),
-                path: files[index].relative_path.clone(),
-                outcome: FileOutcome::Ignored,
-                reason: Some("ignore rule".to_owned()),
-                bytes_sent: None,
-                upload_time: None,
-            });
+        // In a Retry, the failed paths of this Source; every other item is
+        // left as it is, silently (no events, not counted).
+        let retried: Option<HashSet<String>> = self
+            .retry
+            .as_ref()
+            .map(|r| r.failed.get(name).cloned().unwrap_or_default());
+        let wanted = |path: &str| retried.as_ref().is_none_or(|set| set.contains(path));
+        if retried.is_none() {
+            for &index in &packaging.ignored {
+                self.emit(RunEvent::FileOutcome {
+                    source: name.to_owned(),
+                    path: files[index].relative_path.clone(),
+                    outcome: FileOutcome::Ignored,
+                    reason: Some("ignore rule".to_owned()),
+                    bytes_sent: None,
+                    upload_time: None,
+                });
+            }
         }
         let held = self.too_recent(config, &files, &packaging);
         let loose: Vec<SourceFile> = packaging
@@ -485,11 +595,13 @@ impl Run {
             .filter(|&&i| !held.files.contains(&i))
             .map(|&i| files[i].clone())
             .collect();
-        let (plans, known) = self.plan(name, &remote_dir, source, &loose).await?;
+        let (plans, known) = self
+            .plan(name, &remote_dir, source, &loose, &wanted)
+            .await?;
         let mut nodes = Vec::new();
-        let deferred = self.defer(name, &files, &packaging, &held, &known, &mut nodes);
+        let deferred = self.defer(name, &files, &packaging, &held, &known, &mut nodes, &wanted);
         let plans = self
-            .verify_unchanged(session, name, &remote_dir, &loose, plans)
+            .verify_unchanged(session, name, &remote_dir, &loose, plans, &wanted)
             .await?;
         let mut items: Vec<Item> = loose
             .iter()
@@ -505,8 +617,30 @@ impl Run {
             )
             .collect();
         items.sort_by(|a, b| compare_paths(a.path(), b.path()));
+        if let (Some(set), Some(retry)) = (&retried, &self.retry) {
+            let present: HashSet<&str> = files
+                .iter()
+                .map(|f| f.relative_path.as_str())
+                .chain(packaging.archives.iter().map(|a| a.path.as_str()))
+                .collect();
+            let mut gone: Vec<&String> = set
+                .iter()
+                .filter(|p| !present.contains(p.as_str()))
+                .collect();
+            gone.sort_by(|a, b| compare_paths(a, b));
+            for path in gone {
+                self.warn(
+                    Some(name),
+                    format!(
+                        "{path} failed in Run {} and is no longer in the Source; not retried",
+                        retry.of
+                    ),
+                );
+            }
+        }
         // Archive sizes are known only once built; members' sizes stand in.
         let (count, bytes) = items.iter().fold((0, 0), |(n, b), item| match item {
+            _ if !wanted(item.path()) => (n, b),
             Item::File(_, Plan::Skip(_)) => (n, b),
             Item::File(file, Plan::Upload) => (n + 1, b + file.size),
             Item::Archive(archive) => (
@@ -527,18 +661,31 @@ impl Run {
         for item in items {
             self.check_cancelled()?;
             let path = item.path().to_owned();
+            let quiet = !wanted(&path);
             let (built, size) = match &item {
+                Item::File(_, Plan::Skip(node)) if quiet => {
+                    nodes.push(node.clone());
+                    continue;
+                }
                 Item::File(_, Plan::Skip(node)) => {
                     self.skip(name, &path, node.clone(), &mut nodes);
+                    continue;
+                }
+                Item::File(_, Plan::Upload) if quiet => {
+                    failures.extend(item_problems(&item, &files, NOT_RETRIED.to_owned()));
                     continue;
                 }
                 Item::File(file, Plan::Upload) => (None, file.size),
                 Item::Archive(archive) => {
                     let built = match self
-                        .build_archive(name, source, &files, archive, &mut staging)
+                        .build_archive(name, source, &files, archive, &mut staging, quiet)
                         .await?
                     {
                         Ok(built) => built,
+                        Err(_) if quiet => {
+                            failures.extend(item_problems(&item, &files, NOT_RETRIED.to_owned()));
+                            continue;
+                        }
                         Err(reason) => {
                             self.fail_item(name, &path, reason, &item, &files, &mut failures);
                             continue;
@@ -552,7 +699,15 @@ impl Run {
                     {
                         let mut node = archive_node(archive, built);
                         node.direct_upload = stored.direct_upload;
-                        self.skip(name, &path, node, &mut nodes);
+                        if quiet {
+                            nodes.push(node);
+                        } else {
+                            self.skip(name, &path, node, &mut nodes);
+                        }
+                        continue;
+                    }
+                    if quiet {
+                        failures.extend(item_problems(&item, &files, NOT_RETRIED.to_owned()));
                         continue;
                     }
                     let size = built.size;
@@ -724,13 +879,15 @@ impl Run {
     /// Decides per listed file whether it is already delivered unchanged.
     /// Same size and modified time: skip. Same size, other modified time:
     /// hash it and skip if the content is the same (the new modified time is
-    /// recorded). Anything else uploads.
+    /// recorded). Anything else uploads. Files not `wanted` (by a Retry) are
+    /// hashed without events.
     async fn plan(
         &self,
         name: &str,
         remote_dir: &str,
         source: &dyn Source,
         files: &[SourceFile],
+        wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<(Vec<Plan>, HashMap<String, FileState>), Stop> {
         let Some(state) = &self.state else {
             return Ok((files.iter().map(|_| Plan::Upload).collect(), HashMap::new()));
@@ -757,7 +914,10 @@ impl Run {
                 Some(stored) if stored.kind == StoredKind::File && stored.size == file.size => {
                     if stored.modified == Some(file.modified) {
                         Plan::Skip(stored_node(file, stored))
-                    } else if self.same_content(name, source, file, stored).await {
+                    } else if self
+                        .same_content(name, source, file, stored, !wanted(&file.relative_path))
+                        .await
+                    {
                         state.record_file(
                             &self.file_key(name, remote_dir, &file.relative_path),
                             &FileState {
@@ -828,7 +988,9 @@ impl Run {
 
     /// Reports what Too Recent holds back (Skipped, reason Too Recent) and
     /// returns the Manifest's `deferred` list. A held-back file delivered
-    /// earlier stays in the Manifest with what was delivered.
+    /// earlier stays in the Manifest with what was delivered. Paths not
+    /// `wanted` (by a Retry) are deferred without events or counts.
+    #[allow(clippy::too_many_arguments)]
     fn defer(
         &mut self,
         source: &str,
@@ -837,6 +999,7 @@ impl Run {
         held: &Held,
         known: &HashMap<String, FileState>,
         nodes: &mut Vec<ManifestNode>,
+        wanted: &dyn Fn(&str) -> bool,
     ) -> Vec<Problem> {
         const REASON: &str = "Too Recent";
         let mut paths: Vec<&str> = held
@@ -848,6 +1011,7 @@ impl Run {
                     .iter()
                     .map(|&n| plan.archives[n].path.as_str()),
             )
+            .filter(|path| wanted(path))
             .collect();
         paths.sort_by(|a, b| compare_paths(a, b));
         for path in paths {
@@ -895,9 +1059,14 @@ impl Run {
                 size: f.size,
             })
             .collect();
+        // A Retry names Archives as the Run it repeats did.
+        let started_at = self
+            .retry
+            .as_ref()
+            .map_or(self.started_at, |r| r.started_at);
         let names = NameContext {
             source: source.to_owned(),
-            date: self.started_at.to_offset(time::UtcOffset::UTC).date(),
+            date: started_at.to_offset(time::UtcOffset::UTC).date(),
         };
         self.packagers[source].plan(&plan_files, &names)
     }
@@ -923,7 +1092,8 @@ impl Run {
     }
 
     /// Builds one Archive in the Staging Folder. The inner result is the
-    /// Archive's own outcome; the outer one stops the Run (cancel).
+    /// Archive's own outcome; the outer one stops the Run (cancel). `quiet`
+    /// (an Archive a Retry does not repeat) emits no events.
     async fn build_archive(
         &self,
         source_name: &str,
@@ -931,18 +1101,21 @@ impl Run {
         files: &[SourceFile],
         archive: &PlannedArchive,
         staging: &mut Option<Staging>,
+        quiet: bool,
     ) -> Result<Result<BuiltArchive, String>, Stop> {
         if let Some(reason) = &archive.collision {
             return Ok(Err(reason.clone()));
         }
-        self.emit(RunEvent::FileOutcome {
-            source: source_name.to_owned(),
-            path: archive.path.clone(),
-            outcome: FileOutcome::Hashing,
-            reason: None,
-            bytes_sent: None,
-            upload_time: None,
-        });
+        if !quiet {
+            self.emit(RunEvent::FileOutcome {
+                source: source_name.to_owned(),
+                path: archive.path.clone(),
+                outcome: FileOutcome::Hashing,
+                reason: None,
+                bytes_sent: None,
+                upload_time: None,
+            });
+        }
         if staging.is_none() {
             match Staging::create(self.staging_base().as_deref(), self.run_id) {
                 Ok(created) => *staging = Some(created),
@@ -954,7 +1127,9 @@ impl Run {
             _ = self.cancel.cancelled() => return Err(Stop::Exit(ExitCode::Cancelled)),
             built = archives::build(staging, source, files, archive) => built,
         };
-        if let Ok(built) = &built {
+        if let Ok(built) = &built
+            && !quiet
+        {
             self.emit(RunEvent::ArchiveBuilt {
                 source: source_name.to_owned(),
                 path: archive.path.clone(),
@@ -998,16 +1173,7 @@ impl Run {
             bytes_sent: None,
             upload_time: None,
         });
-        match item {
-            Item::File(..) => failures.push(Problem {
-                path: path.to_owned(),
-                reason,
-            }),
-            Item::Archive(archive) => failures.extend(archive.members.iter().map(|m| Problem {
-                path: files[m.index].relative_path.clone(),
-                reason: format!("Archive {path}: {reason}"),
-            })),
-        }
+        failures.extend(item_problems(item, files, reason));
     }
 
     /// Hashes a Source file and compares it with what was delivered.
@@ -1017,15 +1183,18 @@ impl Run {
         source: &dyn Source,
         file: &SourceFile,
         stored: &FileState,
+        quiet: bool,
     ) -> bool {
-        self.emit(RunEvent::FileOutcome {
-            source: name.to_owned(),
-            path: file.relative_path.clone(),
-            outcome: FileOutcome::Hashing,
-            reason: None,
-            bytes_sent: None,
-            upload_time: None,
-        });
+        if !quiet {
+            self.emit(RunEvent::FileOutcome {
+                source: name.to_owned(),
+                path: file.relative_path.clone(),
+                outcome: FileOutcome::Hashing,
+                reason: None,
+                bytes_sent: None,
+                upload_time: None,
+            });
+        }
         let Ok(reader) = source.open_read(&file.relative_path).await else {
             return false;
         };
@@ -1050,10 +1219,15 @@ impl Run {
         remote_dir: &str,
         files: &[SourceFile],
         mut plans: Vec<Plan>,
+        wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<Plan>, Stop> {
         let level = self.config.upload.verify_remote;
         for (file, plan) in files.iter().zip(plans.iter_mut()) {
             let Plan::Skip(node) = plan else { continue };
+            // A Retry repeats only its failed files; leave the rest alone.
+            if !wanted(&file.relative_path) {
+                continue;
+            }
             let (verify, warning) = self.access.should_verify(level);
             if let Some(warning) = warning {
                 self.warn(None, warning);
@@ -1275,6 +1449,25 @@ impl Item<'_> {
             Item::File(file, _) => &file.relative_path,
             Item::Archive(archive) => &archive.path,
         }
+    }
+}
+
+/// The Manifest failures of an item not delivered: the file itself, or
+/// each member of an Archive.
+fn item_problems(item: &Item, files: &[SourceFile], reason: String) -> Vec<Problem> {
+    match item {
+        Item::File(..) => vec![Problem {
+            path: item.path().to_owned(),
+            reason,
+        }],
+        Item::Archive(archive) => archive
+            .members
+            .iter()
+            .map(|m| Problem {
+                path: files[m.index].relative_path.clone(),
+                reason: format!("Archive {}: {reason}", archive.path),
+            })
+            .collect(),
     }
 }
 
