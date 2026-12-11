@@ -14,6 +14,7 @@ mod meter;
 mod orchestrator;
 pub mod remote;
 mod run;
+pub mod s3;
 pub mod secrets;
 pub mod sftp;
 pub mod source;
