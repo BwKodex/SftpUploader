@@ -1,0 +1,2 @@
+*.zip binary
+expected.sha256 text eol=lf

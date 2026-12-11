@@ -81,7 +81,10 @@ impl Remote for SftpRemote {
             .map(Pin::parse)
             .transpose()?;
         let password = secrets.get(names::SFTP_PASSWORD).ok_or_else(|| {
-            RemoteError::failed(format!("no SFTP password: set {}", names::SFTP_PASSWORD))
+            RemoteError::failed(format!(
+                "no SFTP password: set {} or store it with --set-secret sftp_password",
+                names::SFTP_PASSWORD
+            ))
         })?;
 
         // `sftp.connect_timeout_seconds` bounds connecting, key exchange and

@@ -27,6 +27,8 @@ sftpuploader-core.workspace = true
 sftpuploader-engine.workspace = true
 tokio.workspace = true
 time.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
