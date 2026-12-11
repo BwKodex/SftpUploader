@@ -2,7 +2,7 @@
 //! files of a Source are ignored, uploaded as-is or packed into which
 //! Archive, given its Packaging Policy and rules.
 
-use sftpuploader_core::archive::{NameContext, Plan, PlanFile};
+use sftpuploader_core::archive::{LegacyRules, NameContext, Plan, PlanFile};
 use sftpuploader_core::config::Config;
 use sftpuploader_core::packaging::Packager;
 use time::macros::date;
@@ -251,6 +251,168 @@ companion = "{base}.dat"
     let err = err.to_string();
     assert!(err.contains("source[alpha].rules[0].companion"), "{err}");
     assert!(err.contains("{base}"), "{err}");
+}
+
+#[test]
+fn the_ignore_lists_and_built_in_junk_patterns_are_ignore_rules_too() {
+    let files = files(&[
+        ".DS_Store",
+        "d/Thumbs.db",
+        "d/global.txt",
+        "d/source.txt",
+        "d/a.bak",
+        "d/b.old",
+        "d/keep.txt",
+    ]);
+    let plan = packager_with(
+        r#"
+[ignore]
+files = ["d/global.txt"]
+patterns = ['\.bak$']
+"#,
+        r#"
+ignore.files = ["d/source.txt"]
+ignore.patterns = ['\.OLD$']
+
+[[source.rules]]
+kind = "keep"
+pattern = '.'
+"#,
+    )
+    .plan(&files, &context());
+    let outcome = outcome(&plan, &files);
+    assert_eq!(outcome.as_is, v(&["d/keep.txt"]));
+    assert_eq!(
+        outcome.ignored,
+        v(&[
+            ".DS_Store",
+            "d/Thumbs.db",
+            "d/a.bak",
+            "d/b.old",
+            "d/global.txt",
+            "d/source.txt"
+        ])
+    );
+}
+
+#[test]
+fn built_in_junk_patterns_can_be_switched_off() {
+    let files = files(&[".DS_Store"]);
+    let plan = packager_with("[ignore]\nuse_defaults = false\n", "").plan(&files, &context());
+    assert_eq!(outcome(&plan, &files).as_is, v(&[".DS_Store"]));
+}
+
+#[test]
+fn unsupported_pattern_constructs_are_reported_for_every_rule() {
+    let config = Config::from_toml_str(
+        r#"
+[[source]]
+name = "alpha"
+directory = "/data"
+
+[[source.rules]]
+kind = "ignore"
+pattern = '^(?!keep)'
+
+[[source.rules]]
+kind = "archive"
+name = "pairs"
+pattern = '(a)\1'
+"#,
+    )
+    .unwrap();
+    let err = Packager::compile(&config, &config.source[0])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("source[alpha].rules[0].pattern: lookaround"),
+        "{err}"
+    );
+    assert!(
+        err.contains("source[alpha].rules[1].pattern: backreferences"),
+        "{err}"
+    );
+}
+
+const LEGACY: &str = r#"
+[[archive.rules]]
+name = "tiles"
+pattern = '\.jpg$'
+grouping = "per_directory"
+"#;
+
+#[test]
+fn legacy_archive_rules_plan_exactly_as_before_when_the_source_has_no_rules() {
+    let files = files(&["s1/b.jpg", "s1/a.JPG", "s1/notes.txt", "top.jpg"]);
+    let legacy = {
+        let config = Config::from_toml_str(LEGACY).unwrap();
+        LegacyRules::compile(&config.archive.rules)
+            .unwrap()
+            .plan(&files, &context())
+    };
+    let plan = packager_with(&format!("[ignore]\nuse_defaults = false\n{LEGACY}"), "")
+        .plan(&files, &context());
+    assert_eq!(plan.archives, legacy.archives);
+    assert_eq!(plan.as_is, legacy.as_is);
+    assert_eq!(plan.archives[0].entry_base.as_deref(), Some("s1"));
+    assert_eq!(outcome(&plan, &files).default_routed, v(&["s1/notes.txt"]));
+}
+
+#[test]
+fn legacy_archive_rules_rank_with_archive_rules_below_ignore_and_keep() {
+    let files = files(&["s1/a.jpg", "s1/b.jpg", "s1/c.jpg", "s1/d.tif", "s1/e.txt"]);
+    let plan = packager_with(
+        LEGACY,
+        r#"
+packaging_policy = "archive"
+
+[[source.rules]]
+kind = "ignore"
+pattern = 'a\.jpg$'
+
+[[source.rules]]
+kind = "keep"
+pattern = 'b\.jpg$'
+
+[[source.rules]]
+kind = "archive"
+name = "first"
+pattern = 'c\.jpg$|\.tif$'
+"#,
+    )
+    .plan(&files, &context());
+    assert_eq!(
+        outcome(&plan, &files),
+        Outcome {
+            ignored: v(&["s1/a.jpg"]),
+            as_is: v(&["s1/b.jpg"]),
+            archives: vec![
+                (s("_run.zip"), None, v(&["s1/e.txt"])),
+                (
+                    s("first-alpha.zip"),
+                    Some(s("first")),
+                    v(&["s1/c.jpg", "s1/d.tif"])
+                ),
+            ],
+            default_routed: v(&["s1/e.txt"]),
+        }
+    );
+}
+
+#[test]
+fn an_archive_named_like_a_kept_file_is_a_name_collision() {
+    let files = files(&["images-alpha.zip", "x.tif"]);
+    let plan = packager(
+        r#"
+[[source.rules]]
+kind = "archive"
+name = "images"
+pattern = '\.tif$'
+"#,
+    )
+    .plan(&files, &context());
+    assert!(plan.archives[0].collision.is_some());
+    assert_eq!(outcome(&plan, &files).as_is, v(&["images-alpha.zip"]));
 }
 
 #[test]

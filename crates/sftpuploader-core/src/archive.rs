@@ -7,9 +7,9 @@
 //! files. Everything else is uploaded as-is.
 //!
 //! The plan holds indices into the caller's file list, so the engine keeps
-//! its own file records. The packaging-policy model (#33 onwards) is meant
-//! to produce the same [`Plan`] shape, adding Run Unit and Group to
-//! [`PlannedArchive`].
+//! its own file records. The packaging model ([`crate::packaging`]) runs
+//! these rules after a Source's Ignore, Keep and Archive rules and produces
+//! the same [`Plan`] shape.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -110,10 +110,22 @@ impl LegacyRules {
 
     /// Plans the given files (any order).
     pub fn plan(&self, files: &[PlanFile], names: &NameContext) -> Plan {
+        self.plan_indices(files, 0..files.len(), names)
+    }
+
+    /// Plans only the files at `indices` (the rest of `files` is not
+    /// considered, except as names an Archive may collide with).
+    pub(crate) fn plan_indices(
+        &self,
+        files: &[PlanFile],
+        indices: impl IntoIterator<Item = usize>,
+        names: &NameContext,
+    ) -> Plan {
         // (rule index, directory or None for per_rule) -> member indices.
         let mut groups: BTreeMap<(usize, Option<String>), Vec<usize>> = BTreeMap::new();
         let mut as_is = Vec::new();
-        for (index, file) in files.iter().enumerate() {
+        for index in indices {
+            let file = &files[index];
             let Some(rule_index) = self
                 .rules
                 .iter()

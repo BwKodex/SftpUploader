@@ -11,12 +11,13 @@
 //! itself kept; otherwise the file falls through to the Archive rules and
 //! the policy default.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use regex::Regex;
 
 use crate::archive::{
-    NameContext, Plan, PlanFile, PlannedArchive, PlannedMember, expand, mark_collisions, parent,
+    LegacyRules, NameContext, Plan, PlanFile, PlannedArchive, PlannedMember, expand,
+    mark_collisions, parent,
 };
 use crate::config::{
     Config, ConfigError, PackagingPolicy, RuleKind, SourceConfig, compile_pattern,
@@ -27,15 +28,24 @@ use crate::zip::compare_entry_names;
 /// The default name of a run-level Archive when there is no run pattern.
 const RUN_LEVEL_NAME: &str = "_run.zip";
 
+/// The built-in junk files (`ignore.use_defaults`), in any directory.
+const JUNK_PATTERN: &str = r"(^|/)(\.DS_Store|Thumbs\.db|desktop\.ini)$";
+
 /// The compiled packaging rules of one Source.
 #[derive(Debug, Clone)]
 pub struct Packager {
     policy: PackagingPolicy,
+    /// Exact Source-relative paths (`ignore.files`, `source.ignore.files`).
+    ignore_files: HashSet<String>,
+    /// Ignore rules, the ignore pattern lists and the junk patterns.
     ignore: Vec<Regex>,
     keep: Vec<Regex>,
     companions: Vec<CompanionRule>,
     /// In config order; the first match wins.
     archive: Vec<(String, Regex)>,
+    /// The global legacy `archive.rules`: ranked with the Archive rules,
+    /// after the Source's own.
+    legacy: LegacyRules,
 }
 
 /// A Keep rule that declares a Companion.
@@ -71,16 +81,44 @@ impl Packager {
     /// Compiles the rules that apply to `source`. Every unusable pattern or
     /// companion template is reported (key path, message and suggestion),
     /// not only the first.
-    pub fn compile(_config: &Config, source: &SourceConfig) -> Result<Self, ConfigError> {
+    pub fn compile(config: &Config, source: &SourceConfig) -> Result<Self, ConfigError> {
         let mut problems = Vec::new();
+        let at = format!("source[{}]", source.name);
         let mut packager = Packager {
             policy: source.packaging_policy,
+            ignore_files: config
+                .ignore
+                .files
+                .iter()
+                .chain(&source.ignore.files)
+                .cloned()
+                .collect(),
             ignore: Vec::new(),
             keep: Vec::new(),
             companions: Vec::new(),
             archive: Vec::new(),
+            legacy: LegacyRules::default(),
         };
-        let at = format!("source[{}]", source.name);
+        match LegacyRules::compile(&config.archive.rules) {
+            Ok(legacy) => packager.legacy = legacy,
+            Err(e) => problems.push(e.to_string()),
+        }
+        if config.ignore.use_defaults {
+            packager
+                .ignore
+                .push(compile_pattern(JUNK_PATTERN).expect("valid"));
+        }
+        let ignore_lists = [
+            ("ignore.patterns".to_owned(), &config.ignore.patterns),
+            (format!("{at}.ignore.patterns"), &source.ignore.patterns),
+        ];
+        for (key, list) in ignore_lists {
+            for (i, text) in list.iter().enumerate() {
+                if let Some(regex) = pattern(&format!("{key}[{i}]"), text, &mut problems) {
+                    packager.ignore.push(regex);
+                }
+            }
+        }
         for (i, rule) in source.rules.iter().enumerate() {
             let key = format!("{at}.rules[{i}]");
             let Some(regex) = pattern(&format!("{key}.pattern"), &rule.pattern, &mut problems)
@@ -117,21 +155,30 @@ impl Packager {
         let routes = self.routes(files);
         let mut plan = Plan::default();
         let mut packed: Vec<Vec<usize>> = vec![Vec::new(); self.archive.len()];
-        let mut default_packed = Vec::new();
+        let mut unmatched = Vec::new();
         for (index, route) in routes.iter().enumerate() {
             match route {
                 Route::Ignored => plan.ignored.push(index),
                 Route::Kept => plan.as_is.push(index),
                 Route::Archived(rule) => packed[*rule].push(index),
-                Route::Default => {
-                    plan.default_routed.push(index);
-                    match self.policy {
-                        PackagingPolicy::Upload => plan.as_is.push(index),
-                        PackagingPolicy::Archive => default_packed.push(index),
-                    }
-                }
+                Route::Default => unmatched.push(index),
             }
         }
+        if !self.legacy.is_empty() {
+            let legacy = self.legacy.plan_indices(files, unmatched, names);
+            plan.archives.extend(legacy.archives);
+            unmatched = legacy.as_is;
+        }
+        let mut default_packed = Vec::new();
+        for index in unmatched {
+            plan.default_routed.push(index);
+            match self.policy {
+                PackagingPolicy::Upload => plan.as_is.push(index),
+                PackagingPolicy::Archive => default_packed.push(index),
+            }
+        }
+        plan.as_is.sort_unstable();
+        plan.default_routed.sort_unstable();
         if !default_packed.is_empty() {
             // The Source root is the only Run Unit and there is no Group, so
             // this is its run-level Archive.
@@ -151,6 +198,9 @@ impl Packager {
             plan.archives
                 .push(archive(path, Some(name.clone()), indices, files));
         }
+        for archive in &mut plan.archives {
+            archive.collision = None;
+        }
         mark_collisions(&mut plan.archives, files, &plan.as_is);
         plan.archives
             .sort_by(|a, b| compare_paths(&a.path, &b.path));
@@ -164,7 +214,9 @@ impl Packager {
         let mut pending: Vec<(usize, Vec<Vec<Glob>>)> = Vec::new();
         for (index, file) in files.iter().enumerate() {
             let path = file.path.as_str();
-            let route = if self.ignore.iter().any(|re| re.is_match(path)) {
+            let route = if self.ignore_files.contains(path)
+                || self.ignore.iter().any(|re| re.is_match(path))
+            {
                 Route::Ignored
             } else if self.keep.iter().any(|re| re.is_match(path)) {
                 Route::Kept
