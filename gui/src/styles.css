@@ -93,3 +93,24 @@ input:not([type]), input[type="text"] { padding: 5px 8px; border: 1px solid var(
 .doc pre.code { background: var(--logbg); color: var(--logtx); padding: 10px; border-radius: 6px; overflow: auto; }
 .doc pre.code code { background: none; padding: 0; }
 .doclink { color: var(--blue); }
+
+/* Settings (#47) */
+.savebar { position: sticky; top: -20px; background: var(--bg); z-index: 5; padding: 6px 0; border-bottom: 1px solid var(--bd); }
+.savebar h2 { margin: 0; }
+.note { background: var(--surf2); border-radius: 6px; padding: 8px 10px; margin: 8px 0; }
+.fields { display: grid; grid-template-columns: minmax(160px, 220px) minmax(0, 1fr) minmax(0, auto); gap: 6px 12px; align-items: center; }
+.field { display: contents; }
+.field .control { display: flex; flex-direction: column; gap: 2px; }
+.wide { width: 100%; }
+.rules { margin-top: 8px; }
+.rulelist { margin: 6px 0; }
+.ruleline input.wide { flex: 1; min-width: 160px; width: auto; }
+.grid2 { display: grid; grid-template-columns: minmax(140px, 200px) minmax(0, 1fr); gap: 6px 12px; align-items: start; margin: 8px 0; }
+.problems { list-style: none; padding: 0; margin: 4px 0; }
+button.link { background: none; border: 0; color: var(--blue); padding: 0; cursor: pointer; }
+button.danger { color: var(--bad); }
+tr.sel { background: var(--sel); }
+.modal.wide { width: min(760px, 94vw); max-height: 90vh; overflow: auto; }
+.parts { list-style: none; padding: 0; }
+.parts pre.log { height: auto; max-height: 200px; }
+h3.inline { display: inline; }

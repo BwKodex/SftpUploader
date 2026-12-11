@@ -26,6 +26,7 @@ import type {
   UploadView_Serialize,
 } from "../bindings";
 import * as fixtures from "./fixtures";
+import { NOT_MINE, SettingsMock } from "./settingsMock";
 
 type Channelish = { id: number };
 
@@ -99,6 +100,8 @@ export class MockBackend {
   restoreResult: ((request: RestoreRequest) => { events: RestoreEvent_Serialize[]; report: RestoreReport_Serialize }) | null = null;
   /** A host-key question is waiting for `confirm_host_key`. */
   hostKeyPending = false;
+  /** The Settings commands (#47). */
+  settings = new SettingsMock();
   run: MockRun | null = null;
   readonly scripted: MockOptions["scripted"];
 
@@ -113,7 +116,7 @@ export class MockBackend {
 
   /** Installs this backend as the Tauri IPC. */
   install(): this {
-    mockIPC((cmd, args) => this.handle(cmd, (args ?? {}) as Record<string, unknown>));
+    mockIPC((cmd, args) => this.handle(cmd, (args ?? {}) as Record<string, unknown>), { shouldMockEvents: true });
     return this;
   }
 
@@ -173,8 +176,11 @@ export class MockBackend {
         return this.dialog.save;
       case "open_releases_page":
         return null;
-      default:
+      default: {
+        const answer = this.settings.handle(cmd, args);
+        if (answer !== NOT_MINE) return answer;
         throw { code: "notFound", message: `the mock has no command ${cmd}` } satisfies AppError;
+      }
     }
   }
 

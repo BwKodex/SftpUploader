@@ -6,6 +6,7 @@ import { commands } from "../ipc/bindings";
 import type { AppInfo } from "../ipc/bindings";
 import { RunProvider, useRun } from "../run/RunContext";
 import { HostKeyModal } from "./HostKeyModal";
+import { InternalErrorDialog } from "./InternalErrorDialog";
 import { SCREENS } from "./screens";
 import type { ScreenId } from "./screens";
 import { useTheme } from "./theme";
@@ -66,6 +67,7 @@ function Shell() {
         <Screen navigate={setPage} />
       </main>
       <HostKeyModal />
+      <InternalErrorDialog />
     </div>
   );
 }

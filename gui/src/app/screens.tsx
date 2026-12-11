@@ -6,7 +6,7 @@ import { UploadScreen } from "../screens/upload/UploadScreen";
 import { HelpScreen } from "../screens/help/HelpScreen";
 import { HistoryScreen } from "../screens/history/HistoryScreen";
 import { RestoreScreen } from "../screens/restore/RestoreScreen";
-import { placeholder } from "../screens/Placeholder";
+import { SettingsScreen } from "../screens/settings/SettingsScreen";
 
 export type ScreenId = "upload" | "history" | "restore" | "settings" | "help";
 
@@ -25,6 +25,6 @@ export const SCREENS: Screen[] = [
   { id: "upload", label: "Upload", component: UploadScreen },
   { id: "history", label: "History", component: HistoryScreen },
   { id: "restore", label: "Restore", component: RestoreScreen },
-  { id: "settings", label: "Settings", component: placeholder("Settings", "Destination, Sources, rules, profiles, Secrets and logging.") },
+  { id: "settings", label: "Settings", component: SettingsScreen },
   { id: "help", label: "Help", component: HelpScreen },
 ];
