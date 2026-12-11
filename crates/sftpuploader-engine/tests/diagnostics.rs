@@ -78,10 +78,12 @@ fn fixture(extra_config: &str) -> Fixture {
         "2026-12-10T08:00:00.000+01:00 INFO  sftpuploader::run: run started\n\
          2026-12-10T08:00:01.000+01:00 INFO  sftpuploader::kex: key exchange: mlkem768x25519-sha256 (post-quantum hybrid)\n\
          2026-12-10T08:00:02.000+01:00 WARN  sftpuploader::file: scans/case17/{FILE_NAME} failed: timeout\n\
-         2026-12-10T08:00:03.000+01:00 WARN  sftpuploader::run: scans: cannot read {home}/scans/case17/{FILE_NAME} for {USER}@{HOST} with {PASSWORD}\n\
+         2026-12-10T08:00:03.000+01:00 WARN  sftpuploader::run: scans: cannot read {unreadable} for {USER}@{HOST} with {PASSWORD}\n\
          2026-12-10T08:00:04.000+01:00 ERROR sftpuploader::panic: internal error: boom at src/lib.rs:12\n\
          backtrace:\n   0: {home}/.cargo/registry/foo.rs:10\n",
-        home = home.display()
+        home = home.display(),
+        // As the platform prints it (backslashes on Windows).
+        unreadable = source_dir.join("case17").join(FILE_NAME).display(),
     );
     std::fs::write(log_dir.join("sftpuploader.2026-12-10.log"), log).unwrap();
     Fixture {
