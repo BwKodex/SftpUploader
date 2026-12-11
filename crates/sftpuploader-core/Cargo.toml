@@ -22,9 +22,12 @@ sha2.workspace = true
 hex.workspace = true
 time.workspace = true
 uuid.workspace = true
+crc32fast.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

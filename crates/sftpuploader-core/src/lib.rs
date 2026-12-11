@@ -4,6 +4,7 @@ pub mod config;
 pub mod hash;
 pub mod manifest;
 pub mod run;
+pub mod zip;
 
 /// The tool version (CalVer `YYYY.M.MICRO`), taken from the workspace
 /// `Cargo.toml`. This is the value written as the Manifest `toolVersion` and

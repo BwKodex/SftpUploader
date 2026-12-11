@@ -1,0 +1,13 @@
+# SHA-256, size in bytes and name of every expected Archive. Lines for
+# committed .zip files repeat their hash; the empty-entries-* Archives are
+# too large to commit and are checked by hash and size only.
+a441b9f5882826aae1b153bf2d7169496eafd624342ae7fc17a5c158c7ba9b22 468 golden-468.zip
+6968aabf73103b561b9af017eb15c74f7eeb12823eca4b1965ab8844cf2b4399 298 zip64-declared.zip
+7ec80ed5f648341e60d55172c77e736168913695597ab603a43afac5498303a1 134 size-below-zip64.zip
+0797d73d6c18146954d26fecf0e9c2f0f85e3fb6fb83a22e99099358b0203de1 182 size-at-zip64.zip
+ffd16f39334fce1efee7b5c4cdc9d28a6a6014371782731a97e297d12737fcc7 1241 ordering.zip
+f4e4052709a516d02ba87ed734373f3bc4872f3bc422e8c745836918b11d370f 132 empty-file.zip
+8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85 22 empty-archive.zip
+eace45b6404e2585ea532fe4e6dd29f584946586970db5b8a10e7f86223231ee 6815558 empty-entries-65534
+53fd05d45d4ac351abd0bbda8d8310e0a69cf2e2652ec055e71b1bf83534dc1d 6815738 empty-entries-65535
+3ef991476368611915f2d889a98fdc364424cf1ffb2c0257b5ae299f3dfe4509 7280098 empty-entries-70000
