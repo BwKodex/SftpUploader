@@ -431,3 +431,41 @@ fn a_per_user_choice_goes_to_the_user_overrides_even_with_a_writable_machine_con
     assert_eq!(read(&s.machine()), MACHINE);
     assert!(read(&s.user()).contains("host_key_fingerprint = \"SHA256:abc\""));
 }
+
+#[cfg(unix)]
+#[test]
+fn one_layers_items_are_replaced_as_a_whole() {
+    let s = setup(MACHINE, None);
+    let key = "source[alpha].rules";
+    let rule = |p: &str| {
+        let mut t = toml::Table::new();
+        t.insert("kind".into(), string("archive"));
+        t.insert("pattern".into(), string(p));
+        t.insert("name".into(), string("raw"));
+        Value::Table(t)
+    };
+    // Writable: the user's own list stays the user's.
+    let mut editor = s.editor();
+    editor
+        .set_items(key, Layer::User, vec![rule("\\.raw$"), rule("\\.dng$")])
+        .unwrap();
+    editor.set_items(key, Layer::Machine, vec![]).unwrap();
+    editor.save().unwrap();
+    let items = s.editor().items(key).unwrap();
+    let layers: Vec<Layer> = items.iter().map(|i| i.layer).collect();
+    assert_eq!(layers, vec![Layer::User, Layer::User]);
+    assert!(!read(&s.machine()).contains("\\.tmp$"));
+
+    // Read-only: the machine layer is refused, the user's still edits.
+    make_read_only(&s.machine());
+    let mut editor = s.editor();
+    assert!(matches!(
+        editor.set_items(key, Layer::Machine, vec![rule("x")]),
+        Err(EditError::ReadOnly { .. })
+    ));
+    editor
+        .set_items(key, Layer::User, vec![rule("\\.raw$")])
+        .unwrap();
+    editor.save().unwrap();
+    assert_eq!(s.editor().items(key).unwrap().len(), 1);
+}

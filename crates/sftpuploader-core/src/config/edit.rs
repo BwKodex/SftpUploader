@@ -756,6 +756,38 @@ impl SettingsEditor {
         Ok(())
     }
 
+    /// Replaces one layer's items of a concatenated list as a whole (a
+    /// rule editor's per-layer table). The Machine layer needs a writable
+    /// Machine Config and, for a Source key, a machine Source.
+    pub fn set_items(
+        &mut self,
+        key: &str,
+        layer: Layer,
+        values: Vec<Value>,
+    ) -> Result<(), EditError> {
+        let resolved = self.list_key(key)?;
+        self.unlocked(key)?;
+        for value in &values {
+            Self::check_item(&resolved, key, value)?;
+        }
+        let layer = match layer {
+            Layer::Machine => {
+                if !self.machine_writable
+                    || resolved.source.is_some_and(|name| !self.in_machine(name))
+                {
+                    return Err(EditError::ReadOnly {
+                        what: format!("the machine items of `{key}`"),
+                    });
+                }
+                Layer::Machine
+            }
+            _ => Layer::User,
+        };
+        self.check_file(layer)?;
+        self.write_list(layer, &resolved, values);
+        Ok(())
+    }
+
     /// Replaces item `index` (of [`SettingsEditor::items`]).
     pub fn update_item(&mut self, key: &str, index: usize, value: Value) -> Result<(), EditError> {
         let resolved = self.list_key(key)?;
