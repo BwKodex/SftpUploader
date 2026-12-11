@@ -2190,10 +2190,15 @@ dependencies = [
 name = "sftpuploader-engine"
 version = "2026.12.0"
 dependencies = [
+ "aes",
  "async-trait",
+ "cbc",
+ "data-encoding",
+ "des",
  "gethostname",
  "hex",
  "jsonschema",
+ "md5",
  "rusqlite",
  "russh",
  "russh-sftp",

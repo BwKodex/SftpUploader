@@ -33,6 +33,7 @@ use crate::remote::{
     AckedBytes, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
 };
 use crate::secrets::{SecretProvider, names};
+pub use crate::sftp_keys::decode_private_key;
 
 /// Bytes per SFTP WRITE request (OpenSSH's own client uses the same 32 KiB);
 /// smaller when the server's `limits@openssh.com` says so.

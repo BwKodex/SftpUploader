@@ -14,6 +14,7 @@ pub mod remote;
 mod run;
 pub mod secrets;
 pub mod sftp;
+mod sftp_keys;
 pub mod source;
 pub mod state;
 

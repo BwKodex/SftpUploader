@@ -46,6 +46,13 @@ regex = "1"
 # is new, so upgrades are deliberate and re-run the container tier.
 russh = "=0.66.1"
 russh-sftp = "=4.0.0"
+# Legacy PEM key decryption and MD5 host-key fingerprints (the versions russh
+# already pulls in).
+aes = "0.9"
+cbc = { version = "0.2", features = ["block-padding"] }
+des = "0.9"
+md5 = "0.8"
+data-encoding = "2"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
