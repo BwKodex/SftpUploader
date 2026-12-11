@@ -55,7 +55,7 @@ let store: Store = {
       lock("upload.concurrency", 4, "default"), lock("upload.verification", "size", "machine"),
       lock("retry.max_attempts", 5, "env", true, "Set by SFTPUPLOADER_RETRY_MAX_ATTEMPTS"),
       lock("scan.min_file_age_seconds", 60, "default"), lock("report.format", "csv", "user"),
-      lock("ui.theme", "system", "user"), lock("logging.level", "info", "user") ],
+      lock("ui.theme", "system", "user"), lock("logging.level", "info", "user"), lock("logging.retain_days", 14, "user"), lock("logging.format", "text", "user"), lock("logging.directory", "~/.local/state/sftpuploader/logs", "user"), lock("logging.console", "auto", "user"), lock("ui.log_level", "info", "user") ],
     sources: [
       { name: "scanner-a", directory: "/data/scanner-a", remotePath: "/in/a", policy: "archive", profile: "scanner-profile", overriddenFields: [], origin: "machine", groupPattern: "^(?<group>\\d{4})/", runPattern: "^(?<run>\\d{4}-\\d{2}-\\d{2})/", rules: [
         { id: "m1", kind: "ignore", pattern: "\\.(tmp|part)$", origin: "machine" },
