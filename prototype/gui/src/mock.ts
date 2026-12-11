@@ -5,6 +5,7 @@ import type * as C from "./contract";
 const MiB = 1024 * 1024;
 const SOURCES = ["scanner-a", "scanner-b", "exports"];
 
+export const hostKey = { trusted: false };
 export type Theme = "dark" | "light";
 export interface Store {
   theme: Theme;
@@ -90,13 +91,15 @@ export const mock = {
     if (store.run && !store.run.outcome) return;
     const id = `r-${Math.floor(Math.random() * 9000 + 1000)}`;
     const names = ["IMG_00412.tif", "IMG_00413.tif", "index.xml", "report_77.csv", "dump.bin"];
-    store.run = { id, mode: req.mode, log: [`started ${req.mode}${req.retryOf ? ` (retry of ${req.retryOf}: failed files only)` : ""}`, "kex: mlkem768x25519-sha256 (post-quantum)"], progress: null, outcome: null, hostPrompt: null, plan: null, warnings: [] };
+    const needPrompt = !hostKey.trusted;
+    store.run = { id, mode: req.mode, log: [`started ${req.mode}${req.retryOf ? ` (retry of ${req.retryOf}: failed files only)` : ""}`, "kex: mlkem768x25519-sha256 (post-quantum)"], progress: null, outcome: null, hostPrompt: needPrompt ? ({ kind: "hostKeyPrompt", fingerprintSha256: "SHA256:q3Vx…9kLw", fingerprintMd5: "3a:9c:…:e1", known: false } as C.RunEvent) : null, plan: null, warnings: [] };
     const phases: C.Phase[] = ["connecting", "scanning", "planning", "uploading", "verifying", "manifest", "finishing"];
     let t = 0; const total = 18_472, bytesTotal = 42_100 * MiB;
     emit();
     clearInterval(timer);
     timer = window.setInterval(() => {
       const run = store.run; if (!run) return;
+      if (run.hostPrompt) return;
       t += 1;
       const ph = req.mode === "dryRun" ? phases[Math.min(2, Math.floor(t / 6))] : phases[Math.min(6, Math.floor(t / 14))];
       const upl = ph === "uploading" || ph === "verifying" || ph === "manifest" || ph === "finishing";
@@ -120,10 +123,12 @@ export const mock = {
       emit();
     }, 250);
   },
+  answerHostKey(ok: boolean) { if (!store.run) return; if (ok) { hostKey.trusted = true; store.run.hostPrompt = null; note("host key accepted and saved"); } else { clearInterval(timer); store.run.hostPrompt = null; store.run.outcome = "connectFailed"; note("host key rejected (exit 3)"); } emit(); },
   cancel() { clearInterval(timer); if (store.run && !store.run.outcome) { store.run.outcome = "cancelled"; note("cancelled (exit 130)"); emit(); } },
   setTheme(t: Theme) { store.theme = t; emit(); },
   dismiss() { if (store.run?.outcome) { store.run = null; emit(); } },
   setSecret(name: string, set: boolean) { store.secrets = store.secrets.map((s) => (s.name === name ? { ...s, set } : s)); emit(); },
+  saveSettings(draft: Record<string, unknown>) { store.config = { ...store.config, settings: store.config.settings.map((s) => (!s.locked && s.key in draft ? { ...s, value: draft[s.key], layer: "user" } : s)) }; emit(); },
   setSetting(key: string, value: unknown) { store.config = { ...store.config, settings: store.config.settings.map((s) => (s.key === key && !s.locked ? { ...s, value, layer: "user" } : s)) }; emit(); },
   files(runId: string): C.FileRow[] { void runId; return [
     { source: "scanner-b", path: "0042/IMG_77.tif", status: "failed", bytes: 11 * MiB, error: "timeout after 5 attempts" },

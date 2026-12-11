@@ -14,7 +14,7 @@ export type SourceName = string;
 export type RunMode = "upload" | "dryRun";
 export interface RunRequest {
   mode: RunMode;
-  sources: SourceName[] | "all";
+  sources: SourceName[] | "all";   // GUI: checkboxes in the Sources list; applies to Upload and Dry Run
   sourcePathOverrides?: Record<SourceName, string>; // Dry Run only
   strict?: boolean;                                   // Dry Run: warnings fail
   retryOf?: RunId;                                    // retry: only files that failed in that Run (same Sources)
@@ -107,7 +107,7 @@ export interface Commands {
   // config
   get_config(): Promise<ConfigView>;
   validate_config(): Promise<ValidationReport>;
-  save_user_overrides(patch: Record<string, unknown>): Promise<ValidationReport>;
+  save_user_overrides(patch: Record<string, unknown>) /* one Save button sends the whole diff; backend validates the merged result before writing */: Promise<ValidationReport>;
   save_machine_config(patch: Record<string, unknown>): Promise<ValidationReport>; // Err(locked) if not writable
   // secrets (names only ever leave the backend)
   list_secrets(): Promise<{ name: string; set: boolean; viaEnv: boolean }[]>;

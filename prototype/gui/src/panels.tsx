@@ -47,17 +47,27 @@ export function ThemeToggle() {
   return <button onClick={() => mock.setTheme(t === "dark" ? "light" : "dark")} title="Theme (saved as a User Override: ui.theme)">{t === "dark" ? "☾ Dark" : "☀ Light"}</button>;
 }
 
-export function RunButtons() {
+export function RunButtons({ sources }: { sources?: string[] }) {
   const run = useStore((s) => s.run);
+  const sel: C.RunRequest["sources"] = sources ?? "all"; const none = Array.isArray(sel) && sel.length === 0;
   const busy = !!run && !run.outcome;
   return (
     <div className="row">
-      <button disabled={busy} className="primary" onClick={() => mock.start({ mode: "upload", sources: "all" })}>Upload now</button>
-      <button disabled={busy} onClick={() => mock.start({ mode: "dryRun", sources: "all" })}>Dry Run</button>
+      <button disabled={busy || none} className="primary" onClick={() => mock.start({ mode: "upload", sources: sel })}>Upload now{Array.isArray(sel) ? ` (${sel.length})` : ""}</button>
+      <button disabled={busy || none} onClick={() => mock.start({ mode: "dryRun", sources: sel })}>Dry Run</button>
       {busy && <button className="danger" onClick={() => mock.cancel()}>Cancel</button>}
       {run?.outcome && <button onClick={() => mock.dismiss()}>Dismiss</button>}
     </div>
   );
+}
+
+export function HostKeyModal() {
+  const hp = useStore((s) => s.run?.hostPrompt);
+  if (!hp || hp.kind !== "hostKeyPrompt") return null;
+  return (<div className="modalbg"><div className="modal"><h2>Unknown server host key</h2>
+    <p>This is the first connection to <b>sftp.example.org</b>. Verify the fingerprint with the server administrator before trusting it.</p>
+    <div className="mono">{hp.fingerprintSha256}<br />{hp.fingerprintMd5}</div>
+    <div className="row"><button className="primary" onClick={() => mock.answerHostKey(true)}>Trust and continue</button><button onClick={() => mock.answerHostKey(false)}>Reject</button></div></div></div>);
 }
 
 export function RunLog() {
@@ -106,16 +116,18 @@ const mockLastPlan = () => lastPlan;
 export function SettingsPanel() {
   const cfg = useStore((s) => s.config); const secrets = useStore((s) => s.secrets); const problems = useStore((s) => s.problems);
   const [secretEdit, setSecretEdit] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Record<string, unknown>>({}); const dirty = Object.keys(draft).length > 0;
   return (
     <div>
-      <h2>Settings</h2>
+      <div className="row savebar"><h2 style={{ margin: 0 }}>Settings</h2><div className="grow" />{dirty && <span className="muted">{Object.keys(draft).length} unsaved change(s)</span>}
+        <button disabled={!dirty} onClick={() => setDraft({})}>Discard</button><button className="primary" disabled={!dirty} onClick={() => { mock.saveSettings(draft); setDraft({}); }}>Save</button></div>
       <div className="note">Machine Config <span className="mono">{cfg.machineConfigPath}</span> is <b>{cfg.machineConfigWritable ? "writable" : "read-only for this account"}</b>. Overrides saved to <span className="mono">{cfg.userOverridesPath}</span>.</div>
       <h3>Destination <Badge>Machine Config</Badge></h3>
       <div className="grid">{cfg.destination.map((d) => <Setting key={d.key} s={d} />)}</div>
       <h3>Sources <Badge>Machine Config</Badge></h3>
       <table><tbody>{cfg.sources.map((s) => (<tr key={s.name}><td><b>{s.name}</b></td><td className="mono">{s.directory}</td><td className="mono">→ {s.remotePath}</td><td><Badge>{s.policy}</Badge></td><td className="muted">{s.profile ?? "no profile"}</td><td>🔒</td></tr>))}</tbody></table>
       <h3>Your settings</h3>
-      <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable />)}</div>
+      <div className="grid">{cfg.settings.map((s) => <Setting key={s.key} s={s} editable draft={draft} setDraft={setDraft} />)}</div>
       <h3>Secrets <Badge>names only — values never shown</Badge></h3>
       {secrets.map((s) => (<div className="row" key={s.name}><span className="mono">{s.name}</span><Badge kind={s.set ? "good" : "warn"}>{s.set ? "set" : "not set"}</Badge>
         {secretEdit === s.name ? <><input type="password" placeholder="new value" autoFocus /><button onClick={() => { mock.setSecret(s.name, true); setSecretEdit(null); }}>Save</button></> : <button onClick={() => setSecretEdit(s.name)}>Set…</button>}
@@ -126,9 +138,9 @@ export function SettingsPanel() {
     </div>
   );
 }
-function Setting({ s, editable }: { s: C.SettingView; editable?: boolean }) {
+function Setting({ s, editable, draft, setDraft }: { s: C.SettingView; editable?: boolean; draft?: Record<string, unknown>; setDraft?: (d: Record<string, unknown>) => void }) {
   return (<><label className="mono">{s.key}</label>
-    <span>{editable && !s.locked ? <input value={String(s.value)} onChange={(e) => mock.setSetting(s.key, e.target.value)} /> : <input value={String(s.value)} disabled />}</span>
+    <span>{editable && !s.locked && draft && setDraft ? <input value={String(s.key in draft ? draft[s.key] : s.value)} onChange={(e) => setDraft({ ...draft, [s.key]: e.target.value })} /> : <input value={String(s.value)} disabled />}</span>
     <span className="muted">{s.locked ? `🔒 ${s.lockedReason}` : s.layer}</span></>);
 }
 
