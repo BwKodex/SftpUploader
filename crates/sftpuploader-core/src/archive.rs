@@ -62,6 +62,15 @@ pub struct PlannedArchive {
     /// `per_directory` only: the directory the entry names are relative to
     /// (Manifest `entryBase`; empty for the Source root).
     pub entry_base: Option<String>,
+    /// The Run Unit (the `run` capture of the Source's `run_pattern`) of the
+    /// members; `None` without a run pattern or for files that have none.
+    pub run_unit: Option<String>,
+    /// The Group (the `group` capture of the Source's `group_pattern`) of
+    /// the members; `None` for a run-level Archive.
+    pub group: Option<String>,
+    /// A run-level Archive of a Source with a group or run pattern: it is
+    /// deferred while any file of its Run Unit is Too Recent.
+    pub run_level: bool,
     /// Sorted by entry name, the order the zip stores them in.
     pub members: Vec<PlannedMember>,
     /// Set when another object of the Source has the same path: the Archive
@@ -173,6 +182,9 @@ impl LegacyRules {
                 path,
                 rule: Some(rule.name.clone()),
                 entry_base: dir,
+                run_unit: None,
+                group: None,
+                run_level: false,
                 members,
                 collision: None,
             });
