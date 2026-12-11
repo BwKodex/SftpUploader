@@ -5347,6 +5347,7 @@ dependencies = [
  "ratatui",
  "rpassword",
  "rusqlite",
+ "serde",
  "serde_json",
  "sftpuploader-core",
  "sftpuploader-engine",

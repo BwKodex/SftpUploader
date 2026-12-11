@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sftpuploader_core::config::Config;
+use sftpuploader_core::plan_summary::{PlanSummary, PlannedFile};
 use sftpuploader_core::profile::ProfileStore;
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use time::OffsetDateTime;
@@ -195,14 +196,19 @@ impl RunRequest {
     }
 }
 
-/// Dry Run, Scan and Retry are modes of a Run. `Upload` and `Retry` are
-/// implemented so far; the others end with [`ExitCode::ConfigError`] and a
-/// warning.
+/// Dry Run, Scan and Retry are modes of a Run. `Scan` is not implemented
+/// yet: it ends with [`ExitCode::ConfigError`] and a warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum RunMode {
     Upload,
+    /// Scan and plan only: never connects, needs no Secrets, uploads,
+    /// builds and records nothing (no Run History, no Upload State). Each
+    /// Source gives a [`RunEvent::SourcePlanned`] (the local per-file
+    /// Report), then one [`RunEvent::PlanSummary`] precedes `Finished`.
+    /// Plan warnings do not change the exit code (`--strict` is the
+    /// surface's choice: [`PlanSummary::has_warnings`]).
     DryRun,
     Scan,
     /// Upload only the files that failed in the Run `retry_of`, over its
@@ -309,6 +315,16 @@ pub enum RunEvent {
         source: Option<String>,
         message: String,
     },
+    /// Dry Run: one Source's per-file Report, with real paths. Local only:
+    /// never export it; the Plan Summary is what may leave the machine.
+    #[serde(rename_all = "camelCase")]
+    SourcePlanned {
+        source: String,
+        files: Vec<PlannedFile>,
+    },
+    /// Dry Run: the masked Plan Summary of every planned Source.
+    #[serde(rename_all = "camelCase")]
+    PlanSummary { summary: PlanSummary },
     #[serde(rename_all = "camelCase")]
     Finished { result: RunResult },
 }

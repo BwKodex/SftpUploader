@@ -6,7 +6,6 @@
 //! two Channels: `events` (lossless) and `progress` (latest snapshot).
 
 pub mod hub;
-pub mod plan;
 pub mod view;
 
 use std::path::Path;
@@ -24,8 +23,8 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 
 use crate::hub::{AppError, AttachedRun, RunHub, RunSink, StartRun};
-use crate::plan::PlanSummary;
 use crate::view::{AppInfo, UploadView};
+use sftpuploader_core::plan_summary::PlanSummary;
 
 /// The command-line flag of the launch smoke test: the app exits 0 as soon
 /// as the front end has rendered and called `app_ready`.
@@ -83,10 +82,10 @@ async fn upload_view(hub: State<'_, RunHub>) -> Result<UploadView, AppError> {
     Ok(view::upload_view(hub.inputs()))
 }
 
-/// The latest Dry Run's Plan Summary. None until the Dry Run ticket lands.
+/// The Plan Summary of the latest Dry Run since the app launched.
 #[tauri::command]
-async fn latest_plan_summary() -> Result<Option<PlanSummary>, AppError> {
-    Ok(None)
+async fn latest_plan_summary(hub: State<'_, RunHub>) -> Result<Option<PlanSummary>, AppError> {
+    Ok(hub.latest_plan_summary())
 }
 
 #[tauri::command]

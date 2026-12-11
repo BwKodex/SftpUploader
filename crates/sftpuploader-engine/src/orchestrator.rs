@@ -21,8 +21,10 @@ use sftpuploader_core::manifest::{
     EncoderInfo, ManifestHeader, ManifestNode, NodeKind, Packaging, Problem, ProfileInfo, RunKind,
     compare_paths, write_manifest,
 };
+use sftpuploader_core::mask::Masker;
 use sftpuploader_core::packaging::Packager;
-use sftpuploader_core::profile::{CompressPatterns, ProfileStore};
+use sftpuploader_core::plan_summary::{PlanSummary, SourcePlan, file_report};
+use sftpuploader_core::profile::{CompressPatterns, MaskPattern, ProfileStore};
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use sftpuploader_core::zip::DEFLATE_ENCODER;
 use time::OffsetDateTime;
@@ -95,6 +97,10 @@ struct Run {
 struct SourcePackaging {
     profile: Option<ProfileInfo>,
     compress: CompressPatterns,
+    /// The profile's `mask_patterns` (Plan Summary Shapes).
+    masks: Vec<MaskPattern>,
+    /// The profile's `large_file_warn_mib`, overriding the config's.
+    large_file_warn_mib: Option<u64>,
 }
 
 /// The past Run a Retry repeats.
@@ -120,6 +126,11 @@ enum Plan {
 pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) -> RunResult {
     let meter = Meter::start(ctx.progress);
     let access = AccessPolicy::new(request.config.sftp.remote_access);
+    // A Dry Run records nothing: no Run History, no Upload State.
+    let state = match request.mode {
+        RunMode::DryRun => None,
+        _ => ctx.state,
+    };
     let mut run = Run {
         deps,
         config: request.config,
@@ -131,7 +142,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         cancel: ctx.cancel,
         totals: Totals::default(),
         tool_file_failed: false,
-        state: ctx.state,
+        state,
         access,
         leftovers: Vec::new(),
         watch: None,
@@ -403,6 +414,7 @@ impl Run {
     async fn execute(&mut self, selection: &SourceSelection) -> Result<(), Stop> {
         let kind = match self.mode {
             RunMode::Upload => RunKind::Run,
+            RunMode::DryRun => return self.dry_run(selection).await,
             RunMode::Retry { retry_of } => {
                 self.retry = Some(self.load_retry(retry_of).await?);
                 RunKind::Retry
@@ -416,33 +428,7 @@ impl Run {
         // Configuration problems surface before anything connects.
         let selected = self.selected_sources(selection)?;
         let mut selected = self.retried_sources(selection, selected)?;
-        for config in &mut selected {
-            let source_name = config.name.clone();
-            let fail = |run: &Self, message: String| {
-                run.warn(Some(&source_name), message);
-                Stop::Exit(ExitCode::ConfigError)
-            };
-            let mut packaging = SourcePackaging::default();
-            if let Some(name) = config.profile.clone() {
-                let loaded = match &self.profiles {
-                    Some(store) => store.load(&name).map_err(|e| fail(self, e.to_string()))?,
-                    None => {
-                        return Err(fail(
-                            self,
-                            format!("packaging profile {name:?}: no profile folder is known"),
-                        ));
-                    }
-                };
-                packaging.compress = CompressPatterns::compile(&loaded.profile.compress_patterns)
-                    .map_err(|e| fail(self, e.to_string()))?;
-                packaging.profile = Some(loaded.info());
-                *config = loaded.profile.apply_to(config);
-            }
-            let packager =
-                Packager::compile(&self.config, config).map_err(|e| fail(self, e.to_string()))?;
-            self.packagers.insert(config.name.clone(), packager);
-            self.packaging.insert(config.name.clone(), packaging);
-        }
+        self.prepare_packaging(&mut selected)?;
         let mut sources = Vec::new();
         for config in selected {
             match self.deps.sources.open(&config, self.deps.secrets.as_ref()) {
@@ -474,6 +460,110 @@ impl Run {
             self.upload_source(&config, source.as_ref(), session.as_mut(), kind)
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Loads each Source's Packaging Profile (merging it into the Source)
+    /// and compiles its rules. Problems surface before anything connects.
+    fn prepare_packaging(&mut self, selected: &mut [SourceConfig]) -> Result<(), Stop> {
+        for config in selected.iter_mut() {
+            let source_name = config.name.clone();
+            let fail = |run: &Self, message: String| {
+                run.warn(Some(&source_name), message);
+                Stop::Exit(ExitCode::ConfigError)
+            };
+            let mut packaging = SourcePackaging::default();
+            if let Some(name) = config.profile.clone() {
+                let loaded = match &self.profiles {
+                    Some(store) => store.load(&name).map_err(|e| fail(self, e.to_string()))?,
+                    None => {
+                        return Err(fail(
+                            self,
+                            format!("packaging profile {name:?}: no profile folder is known"),
+                        ));
+                    }
+                };
+                packaging.compress = CompressPatterns::compile(&loaded.profile.compress_patterns)
+                    .map_err(|e| fail(self, e.to_string()))?;
+                packaging.profile = Some(loaded.info());
+                packaging.masks = loaded.profile.mask_patterns.clone();
+                packaging.large_file_warn_mib = loaded.profile.large_file_warn_mib;
+                *config = loaded.profile.apply_to(config);
+            }
+            let packager =
+                Packager::compile(&self.config, config).map_err(|e| fail(self, e.to_string()))?;
+            self.packagers.insert(config.name.clone(), packager);
+            self.packaging.insert(config.name.clone(), packaging);
+        }
+        Ok(())
+    }
+
+    /// The Dry Run: scans and plans every selected Source, offline. Emits
+    /// one per-file Report per Source and the Plan Summary at the end.
+    async fn dry_run(&mut self, selection: &SourceSelection) -> Result<(), Stop> {
+        let mut selected = self.selected_sources(selection)?;
+        self.prepare_packaging(&mut selected)?;
+        let mut maskers = Vec::new();
+        for config in &selected {
+            let masks = &self.packaging[&config.name].masks;
+            let masker = Masker::for_source(config, masks).map_err(|e| {
+                self.warn(Some(&config.name), e.to_string());
+                Stop::Exit(ExitCode::ConfigError)
+            })?;
+            maskers.push(masker);
+        }
+        let mut summary = PlanSummary::new(self.started_at);
+        for (config, masker) in selected.into_iter().zip(maskers) {
+            self.check_cancelled()?;
+            let name = config.name.clone();
+            let source = self
+                .deps
+                .sources
+                .open(&config, self.deps.secrets.as_ref())
+                .map_err(|e| {
+                    self.warn(Some(&name), e.message);
+                    Stop::Exit(ExitCode::ConfigError)
+                })?;
+            self.phase(Phase::Scanning, Some(&name));
+            let mut files = tokio::select! {
+                _ = self.cancel.cancelled() => return Err(Stop::Exit(ExitCode::Cancelled)),
+                listed = source.list() => listed.map_err(|e| {
+                    self.warn(Some(&name), format!("cannot scan the Source: {e}"));
+                    Stop::Exit(ExitCode::ConfigError)
+                })?,
+            };
+            files.sort_by(|a, b| compare_paths(&a.relative_path, &b.relative_path));
+            self.emit(RunEvent::Scanned {
+                source: name.clone(),
+                files: files.len() as u64,
+                bytes: files.iter().map(|f| f.size).sum(),
+            });
+            self.phase(Phase::Planning, Some(&name));
+            let plan = self.archive_plan(&name, &files);
+            let plan_files: Vec<PlanFile> = files
+                .iter()
+                .map(|f| PlanFile {
+                    path: f.relative_path.clone(),
+                    size: f.size,
+                })
+                .collect();
+            summary.add_source(&SourcePlan {
+                source: &name,
+                policy: config.packaging_policy,
+                profile: self.packaging[&name].profile.as_ref(),
+                files: &plan_files,
+                plan: &plan,
+                masker: &masker,
+                large_file_warn_mib: self.packaging[&name]
+                    .large_file_warn_mib
+                    .unwrap_or(self.config.plan.large_file_warn_mib),
+            });
+            self.emit(RunEvent::SourcePlanned {
+                source: name,
+                files: file_report(&plan_files, &plan),
+            });
+        }
+        self.emit(RunEvent::PlanSummary { summary });
         Ok(())
     }
 

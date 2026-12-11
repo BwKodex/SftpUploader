@@ -46,6 +46,12 @@ export function describeEvent(e: RunEvent): string | null {
       return `key exchange: ${e.algorithm} (${e.postQuantum ? "post-quantum hybrid" : "classical"})`;
     case "warning":
       return `${where(e.source)}warning: ${e.message}`;
+    case "sourcePlanned":
+      return `${e.source}: planned ${e.files.length.toLocaleString("en")} files`;
+    case "planSummary": {
+      const n = e.summary.warnings.length;
+      return `Plan Summary ready (${n} warning${n === 1 ? "" : "s"}): View plan`;
+    }
     case "finished": {
       const t = e.result.totals;
       return `Run ${EXIT_TEXT[e.result.exitCode]} (exit ${EXIT_NUMBER[e.result.exitCode]}): ${t.succeeded} uploaded, ${t.skipped} skipped, ${t.failed} failed`;
