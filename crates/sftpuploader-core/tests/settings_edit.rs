@@ -419,3 +419,15 @@ fn pattern_test_reports_counts_only() {
         .unwrap_err();
     assert!(err.message.contains("group"), "{}", err.message);
 }
+
+#[test]
+fn a_per_user_choice_goes_to_the_user_overrides_even_with_a_writable_machine_config() {
+    let s = setup(MACHINE, None);
+    let mut editor = s.editor();
+    editor
+        .set_for_user("sftp.host_key_fingerprint", string("SHA256:abc"))
+        .unwrap();
+    editor.save().unwrap();
+    assert_eq!(read(&s.machine()), MACHINE);
+    assert!(read(&s.user()).contains("host_key_fingerprint = \"SHA256:abc\""));
+}

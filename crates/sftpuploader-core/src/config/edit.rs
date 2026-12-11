@@ -483,6 +483,17 @@ impl SettingsEditor {
 
     /// Sets a setting. See the module documentation for where it goes.
     pub fn set(&mut self, key: &str, value: Value) -> Result<(), EditError> {
+        self.set_in(key, value, None)
+    }
+
+    /// [`SettingsEditor::set`] into the User Overrides whatever the Machine
+    /// Config allows: for per-user choices such as an accepted host key
+    /// (`sftp.host_key_fingerprint`) or `ui.theme`.
+    pub fn set_for_user(&mut self, key: &str, value: Value) -> Result<(), EditError> {
+        self.set_in(key, value, Some(Layer::User))
+    }
+
+    fn set_in(&mut self, key: &str, value: Value, forced: Option<Layer>) -> Result<(), EditError> {
         let resolved = self.resolve(key)?;
         if Self::is_list(&resolved) {
             return Err(EditError::ListSetting {
@@ -500,7 +511,11 @@ impl SettingsEditor {
         if problems.iter().any(|p| p.severity == Severity::Error) {
             return Err(EditError::Invalid(problems));
         }
-        let layer = self.target(key, &resolved)?;
+        let mut layer = self.target(key, &resolved)?;
+        if let Some(forced) = forced {
+            self.check_file(forced)?;
+            layer = forced;
+        }
         let (source, rel) = (resolved.source.map(str::to_owned), resolved.rel.to_owned());
         let doc = self.doc_mut(layer);
         doc.ensure_started();
