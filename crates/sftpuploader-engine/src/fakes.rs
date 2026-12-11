@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::clock::Clock;
 use crate::remote::{
-    AckedBytes, CommandOutput, Remote, RemoteError, RemoteFileInfo, RemoteSession,
+    AckedBytes, CommandOutput, PresentedHostKey, Remote, RemoteError, RemoteFileInfo, RemoteSession,
 };
 use crate::secrets::{Secret, SecretProvider};
 use crate::source::{Source, SourceError, SourceFactory, SourceFile};
@@ -51,6 +51,7 @@ struct RemoteState {
     connections: usize,
     destinations: Vec<SftpConfig>,
     kex: Option<String>,
+    host_key: Option<PresentedHostKey>,
 }
 
 /// An in-memory SFTP server.
@@ -88,6 +89,7 @@ impl FakeRemote {
                 connections: 0,
                 destinations: Vec::new(),
                 kex: None,
+                host_key: None,
             })),
         }
     }
@@ -134,6 +136,18 @@ impl FakeRemote {
     /// Every `connect` fails with `reason`.
     pub fn refuse_connections(&self, reason: &str) {
         lock(&self.state).refuse = Some(reason.to_string());
+    }
+
+    /// The server presents this host key (by default it presents none and
+    /// every connection is accepted). `connect` then refuses an unpinned
+    /// Destination with
+    /// [`UnknownHostKey`](crate::remote::RemoteErrorKind::UnknownHostKey) and a pin that
+    /// matches neither form with `Denied`, like the real adapter.
+    pub fn present_host_key(&self, sha256: &str, md5: &str) {
+        lock(&self.state).host_key = Some(PresentedHostKey {
+            sha256: sha256.to_owned(),
+            md5: md5.to_owned(),
+        });
     }
 
     /// Sessions report `algorithm` as their negotiated key exchange (by
@@ -203,6 +217,26 @@ impl Remote for FakeRemote {
         state.destinations.push(destination.clone());
         if let Some(reason) = &state.refuse {
             return Err(RemoteError::failed(reason.clone()));
+        }
+        if let Some(key) = &state.host_key {
+            match destination.host_key_fingerprint.as_deref() {
+                None => {
+                    return Err(RemoteError::unknown_host_key(
+                        format!(
+                            "the host key is not pinned: the server presents {}",
+                            key.sha256
+                        ),
+                        key.clone(),
+                    ));
+                }
+                Some(pin) if pin != key.sha256 && pin != key.md5 => {
+                    return Err(RemoteError::denied(format!(
+                        "host key mismatch: expected {pin}, the server presents {}",
+                        key.sha256
+                    )));
+                }
+                Some(_) => {}
+            }
         }
         state.connections += 1;
         Ok(Box::new(FakeSession {

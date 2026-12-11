@@ -10,6 +10,7 @@ pub mod clock;
 pub mod data_dir;
 pub mod fakes;
 mod hashing;
+pub mod host_key;
 mod meter;
 mod orchestrator;
 pub mod remote;

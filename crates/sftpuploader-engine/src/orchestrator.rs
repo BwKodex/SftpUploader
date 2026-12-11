@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use crate::archives::{self, BuiltArchive, Staging};
 use crate::data_dir::{STAGING_DIR, account_name};
 use crate::hashing::HashingReader;
+use crate::host_key::{HostKeyDecider, HostKeyDecision, HostKeyQuestion};
 use crate::meter::Meter;
 use crate::remote::RemoteErrorKind;
 use crate::remote::{AckedBytes, RemoteError, RemoteSession, is_post_quantum_kex};
@@ -58,6 +59,7 @@ pub(crate) struct RunContext {
     pub cancel: CancellationToken,
     pub state: Option<StateStore>,
     pub profiles: Option<ProfileStore>,
+    pub host_keys: Option<Arc<dyn HostKeyDecider>>,
 }
 
 /// Why a Run stopped early.
@@ -90,6 +92,8 @@ struct Run {
     packaging: HashMap<String, SourcePackaging>,
     /// What a Retry repeats; `None` for other modes.
     retry: Option<Retry>,
+    /// Asks about an unpinned host key (interactive surfaces).
+    host_keys: Option<Arc<dyn HostKeyDecider>>,
 }
 
 /// What a Source's Packaging Profile adds beyond its rules.
@@ -150,6 +154,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         profiles: ctx.profiles,
         packaging: HashMap::new(),
         retry: None,
+        host_keys: ctx.host_keys,
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -441,17 +446,7 @@ impl Run {
         }
 
         self.phase(Phase::Connecting, None);
-        let connect = self
-            .deps
-            .remote
-            .connect(&self.config.sftp, self.deps.secrets.as_ref());
-        let mut session = tokio::select! {
-            _ = self.cancel.cancelled() => return Err(Stop::Exit(ExitCode::Cancelled)),
-            connected = connect => connected.map_err(|e| {
-                self.warn(None, format!("cannot connect: {e}"));
-                Stop::Exit(ExitCode::ConnectFailed)
-            })?,
-        };
+        let mut session = self.connect().await?;
         self.report_key_exchange(session.as_ref());
         self.clean_leftovers(session.as_mut()).await;
 
@@ -461,6 +456,72 @@ impl Run {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Opens the session. An unpinned host key goes to the decider, if
+    /// any: accepted, the Run connects again with it pinned.
+    async fn connect(&mut self) -> Result<Box<dyn RemoteSession>, Stop> {
+        let error = match self.try_connect().await? {
+            Ok(session) => return Ok(session),
+            Err(e) => e,
+        };
+        let (Some(decider), Some(key)) = (self.host_keys.clone(), error.host_key.clone()) else {
+            return Err(self.connect_failed(&error));
+        };
+        if error.kind != RemoteErrorKind::UnknownHostKey {
+            return Err(self.connect_failed(&error));
+        }
+        let question = HostKeyQuestion {
+            run_id: self.run_id,
+            host: self.config.sftp.host.clone().unwrap_or_default(),
+            port: self.config.sftp.port,
+            sha256: key.sha256,
+            md5: key.md5,
+        };
+        self.emit(RunEvent::HostKeyPrompt {
+            host: question.host.clone(),
+            port: question.port,
+            sha256: question.sha256.clone(),
+            md5: question.md5.clone(),
+        });
+        let decision = tokio::select! {
+            _ = self.cancel.cancelled() => return Err(Stop::Exit(ExitCode::Cancelled)),
+            decision = decider.decide(&question) => decision,
+        };
+        let accepted = decision == HostKeyDecision::Accept;
+        self.emit(RunEvent::HostKeyDecided { accepted });
+        if !accepted {
+            self.warn(
+                None,
+                format!(
+                    "cannot connect: the host key {} of {} was rejected",
+                    question.sha256, question.host
+                ),
+            );
+            return Err(Stop::Exit(ExitCode::ConnectFailed));
+        }
+        self.config.sftp.host_key_fingerprint = Some(question.sha256);
+        match self.try_connect().await? {
+            Ok(session) => Ok(session),
+            Err(e) => Err(self.connect_failed(&e)),
+        }
+    }
+
+    /// One connection attempt; `Err` only when the Run was cancelled.
+    async fn try_connect(&self) -> Result<Result<Box<dyn RemoteSession>, RemoteError>, Stop> {
+        let connect = self
+            .deps
+            .remote
+            .connect(&self.config.sftp, self.deps.secrets.as_ref());
+        tokio::select! {
+            _ = self.cancel.cancelled() => Err(Stop::Exit(ExitCode::Cancelled)),
+            connected = connect => Ok(connected),
+        }
+    }
+
+    fn connect_failed(&self, error: &RemoteError) -> Stop {
+        self.warn(None, format!("cannot connect: {error}"));
+        Stop::Exit(ExitCode::ConnectFailed)
     }
 
     /// Loads each Source's Packaging Profile (merging it into the Source)
