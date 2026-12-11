@@ -7,6 +7,7 @@
 
 mod archives;
 pub mod clock;
+pub mod connection;
 pub mod data_dir;
 pub mod diagnostics;
 pub mod fakes;

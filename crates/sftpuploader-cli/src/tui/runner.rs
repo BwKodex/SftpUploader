@@ -121,19 +121,12 @@ impl Runner {
         let sftp = config.sftp.clone();
         let remote = self.deps.remote.clone();
         let secrets = self.deps.secrets.clone();
-        let timeout = std::time::Duration::from_secs(sftp.connect_timeout_seconds.max(1) + 5);
         self.runtime.spawn(async move {
-            let target = format!(
-                "{}:{}",
-                sftp.host.as_deref().unwrap_or("(no host)"),
-                sftp.port
-            );
-            let result = match tokio::time::timeout(timeout, remote.connect(&sftp, &*secrets)).await
-            {
-                Ok(Ok(_session)) => Ok(format!("connected to {target}")),
-                Ok(Err(e)) => Err(format!("cannot connect to {target}: {e}")),
-                Err(_) => Err(format!("cannot connect to {target}: timed out")),
-            };
+            let result =
+                sftpuploader_engine::connection::check_connection(&*remote, &sftp, &*secrets)
+                    .await
+                    .map(|check| check.to_string())
+                    .map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
         rx
