@@ -81,3 +81,19 @@ fn enums_are_lowercase_snake_case() {
     assert_eq!(config.sftp.upload_strategy, UploadStrategy::Direct);
     assert_eq!(config.source[0].source_type, SourceType::S3);
 }
+
+#[test]
+fn the_host_key_fingerprint_is_optional_and_kept_verbatim() {
+    let pinned = Config::from_toml_str(
+        "[sftp]\nhost_key_fingerprint = \"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        pinned.sftp.host_key_fingerprint.as_deref(),
+        Some("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU")
+    );
+    assert_eq!(
+        Config::from_toml_str("").unwrap().sftp.host_key_fingerprint,
+        None
+    );
+}

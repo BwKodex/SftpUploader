@@ -41,6 +41,10 @@ tokio-util = "0.7"
 async-trait = "0.1"
 zeroize = "1"
 gethostname = "1"
+# SFTP stack, pinned exactly (docs/spec/sftp-and-security.md): russh-sftp 4.0
+# is new, so upgrades are deliberate and re-run the container tier.
+russh = "=0.66.1"
+russh-sftp = "=4.0.0"
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"

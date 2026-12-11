@@ -26,6 +26,8 @@ tokio-util.workspace = true
 async-trait.workspace = true
 zeroize.workspace = true
 gethostname.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -29,6 +29,10 @@ pub struct SftpConfig {
     pub host: Option<String>,
     pub port: u16,
     pub username: Option<String>,
+    /// The pinned host key, `SHA256:<base64>` as `ssh-keygen -l` prints it.
+    /// Unset: a Run that connects refuses the server (exit 3) and names the
+    /// fingerprint it presented.
+    pub host_key_fingerprint: Option<String>,
     pub remote_root: String,
     pub upload_strategy: UploadStrategy,
 }
@@ -39,6 +43,7 @@ impl Default for SftpConfig {
             host: None,
             port: 22,
             username: None,
+            host_key_fingerprint: None,
             remote_root: "/".into(),
             upload_strategy: UploadStrategy::default(),
         }
