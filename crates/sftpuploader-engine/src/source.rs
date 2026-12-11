@@ -1,6 +1,6 @@
 //! The `Source` seam: where a Source's files are read from.
 //!
-//! Adapters: [`DirectorySource`] here, the S3 Source later (ticket #31), and
+//! Adapters: [`DirectorySource`] here, [`crate::s3::S3Source`], and
 //! [`crate::fakes::FakeSource`]. A [`SourceFactory`] turns one configured
 //! `[[source]]` into a [`Source`]; the engine asks it once per Run and Source.
 
@@ -71,7 +71,7 @@ impl std::fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-/// The production [`SourceFactory`]: Directory Sources (S3 comes with #31).
+/// The production [`SourceFactory`]: Directory and S3 Sources.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultSourceFactory;
 
@@ -79,7 +79,7 @@ impl SourceFactory for DefaultSourceFactory {
     fn open(
         &self,
         config: &SourceConfig,
-        _secrets: &dyn SecretProvider,
+        secrets: &dyn SecretProvider,
     ) -> Result<Arc<dyn Source>, SourceError> {
         match config.source_type {
             SourceType::Directory => {
@@ -91,10 +91,7 @@ impl SourceFactory for DefaultSourceFactory {
                 })?;
                 Ok(Arc::new(DirectorySource::new(directory)))
             }
-            SourceType::S3 => Err(SourceError::new(format!(
-                "source '{}': S3 Sources are not supported yet",
-                config.name
-            ))),
+            SourceType::S3 => Ok(Arc::new(crate::s3::S3Source::open(config, secrets)?)),
         }
     }
 }

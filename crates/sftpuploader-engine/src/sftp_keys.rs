@@ -48,7 +48,8 @@ pub fn decode_private_key(text: &str, passphrase: Option<&str>) -> Result<Privat
 
 fn encrypted_without_passphrase() -> RemoteError {
     RemoteError::failed(format!(
-        "the private key is encrypted: set its passphrase as {}",
+        "the private key is encrypted: set its passphrase as {} or store it with \
+         --set-secret sftp_key_passphrase",
         names::SFTP_KEY_PASSPHRASE
     ))
 }

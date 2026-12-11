@@ -87,6 +87,11 @@ jobs:
       - name: Pull the SFTP test server image
         run: |
           docker pull "$(sed -n 's/^pub const IMAGE: &str = "\(.*\)";$/\1/p' crates/sftpuploader-engine/tests/support/sftp_server.rs)"
+      # The digest-pinned MinIO image for the S3 Source tests
+      # (crates/sftpuploader-engine/tests/support/s3_server.rs).
+      - name: Pull the S3 test server image
+        run: |
+          docker pull "$(sed -n 's/^pub const IMAGE: &str = "\(.*\)";$/\1/p' crates/sftpuploader-engine/tests/support/s3_server.rs)"
       - name: Container tests
         run: cargo nextest run --locked --features container-tests -E 'binary(~container)'
 

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 pub use layers::{ConfigInputs, FlagSetting, Layer, LoadedConfig, Origin, load};
+pub(crate) use validate::compile as compile_pattern;
 pub use validate::{Problem, Severity, check_pattern};
 
 /// The newest `schema_version` this tool understands.
@@ -542,7 +543,7 @@ settings_enum!(
 
 /// A configuration document that cannot be read as a [`Config`].
 #[derive(Debug)]
-pub struct ConfigError(String);
+pub struct ConfigError(pub(crate) String);
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -557,6 +558,15 @@ impl Config {
     /// [`load`] (handy for tests and fixtures).
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         toml::from_str(text).map_err(|e| ConfigError(e.to_string()))
+    }
+
+    /// The Data Directory: `state.path` (which `--data-dir` and
+    /// `SFTPUPLOADER_STATE__PATH` set) or the OS default.
+    pub fn data_dir(&self) -> PathBuf {
+        self.state
+            .path
+            .clone()
+            .unwrap_or_else(|| paths::default_data_dir(&|name| std::env::var(name).ok()))
     }
 
     /// The Remote Path of a Source: `remote_root/<name>` by default; a

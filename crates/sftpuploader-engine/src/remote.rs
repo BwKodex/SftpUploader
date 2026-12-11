@@ -63,6 +63,26 @@ pub trait RemoteSession: Send {
     /// (hash Verification through `upload.verify_command`). `Unsupported`
     /// or `Denied` when the server runs no commands for this account.
     async fn run_command(&mut self, command: &str) -> Result<CommandOutput, RemoteError>;
+
+    /// The key exchange algorithm negotiated when the session was opened,
+    /// for example `mlkem768x25519-sha256`. `None` when the adapter has no
+    /// key exchange to report.
+    fn key_exchange(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Whether a key exchange algorithm is a hybrid post-quantum exchange (as
+/// opposed to a classical one such as `curve25519-sha256`).
+pub fn is_post_quantum_kex(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        "mlkem768x25519-sha256"
+            | "mlkem768nistp256-sha256"
+            | "mlkem1024nistp384-sha384"
+            | "sntrup761x25519-sha512"
+            | "sntrup761x25519-sha512@openssh.com"
+    )
 }
 
 /// What a command run by [`RemoteSession::run_command`] produced.

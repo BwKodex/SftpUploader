@@ -50,6 +50,7 @@ struct RemoteState {
     delay: Duration,
     connections: usize,
     destinations: Vec<SftpConfig>,
+    kex: Option<String>,
 }
 
 /// An in-memory SFTP server.
@@ -86,6 +87,7 @@ impl FakeRemote {
                 delay: Duration::ZERO,
                 connections: 0,
                 destinations: Vec::new(),
+                kex: None,
             })),
         }
     }
@@ -127,6 +129,12 @@ impl FakeRemote {
     /// Every `connect` fails with `reason`.
     pub fn refuse_connections(&self, reason: &str) {
         lock(&self.state).refuse = Some(reason.to_string());
+    }
+
+    /// Sessions report `algorithm` as their negotiated key exchange (by
+    /// default they report none).
+    pub fn negotiate_kex(&self, algorithm: &str) {
+        lock(&self.state).kex = Some(algorithm.to_string());
     }
 
     /// Acknowledge `chunk` bytes at a time, waiting `delay` (Tokio time)
@@ -277,6 +285,10 @@ impl RemoteSession for FakeSession {
             .ok_or_else(|| RemoteError::not_found(format!("no such file: {path}")))
     }
 
+    fn key_exchange(&self) -> Option<String> {
+        lock(&self.state).kex.clone()
+    }
+
     async fn stat(&mut self, path: &str) -> Result<Option<RemoteFileInfo>, RemoteError> {
         let size = read_object(&self.state, path)?.map(|b| b.len() as u64);
         Ok(size.map(|size| RemoteFileInfo { size }))
@@ -359,6 +371,7 @@ pub const FAKE_MODIFIED: OffsetDateTime = datetime!(2026-01-01 00:00:00 UTC);
 struct SourceState {
     files: BTreeMap<String, (Vec<u8>, OffsetDateTime)>,
     unreadable: HashMap<String, String>,
+    changes_on_read: HashMap<String, Vec<u8>>,
     list_error: Option<String>,
 }
 
@@ -399,6 +412,15 @@ impl FakeSource {
         lock(&self.state)
             .unreadable
             .insert(path.to_string(), reason.to_string());
+        self
+    }
+
+    /// The file changes to `bytes` the moment it is opened (after it was
+    /// listed), as if written to while the Run reads it.
+    pub fn changes_on_read(self, path: &str, bytes: &[u8]) -> Self {
+        lock(&self.state)
+            .changes_on_read
+            .insert(path.to_string(), bytes.to_vec());
         self
     }
 
@@ -443,9 +465,14 @@ impl Source for FakeSource {
         &self,
         relative_path: &str,
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, SourceError> {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         if let Some(reason) = state.unreadable.get(relative_path) {
             return Err(SourceError::new(reason.clone()));
+        }
+        if let Some(bytes) = state.changes_on_read.remove(relative_path)
+            && let Some(file) = state.files.get_mut(relative_path)
+        {
+            file.0 = bytes;
         }
         let (bytes, _) = state
             .files

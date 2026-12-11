@@ -40,10 +40,15 @@ fn toml_string(path: &Path) -> String {
 /// successful binary Run is in the container tier (`headless_container.rs`).
 #[test]
 fn a_headless_run_that_cannot_connect_prints_the_summary_line_and_exits_3() {
-    let (_dir, config) = fixture();
+    let (dir, config) = fixture();
+    // A Run needs a Data Directory (its run lock and Upload State).
+    let data_dir = dir.path().join("state");
+    std::fs::create_dir(&data_dir).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_sftpuploader"))
         .args(["--headless", "--config"])
         .arg(&config)
+        .arg("--data-dir")
+        .arg(&data_dir)
         .env("SFTPUPLOADER_SFTP_PASSWORD", "unused")
         .output()
         .expect("binary runs");

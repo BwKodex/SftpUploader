@@ -41,6 +41,7 @@ tokio-util = "0.7"
 async-trait = "0.1"
 zeroize = "1"
 gethostname = "1"
+crc32fast = "1.5"
 regex = "1"
 # SFTP stack, pinned exactly (docs/spec/sftp-and-security.md): russh-sftp 4.0
 # is new, so upgrades are deliberate and re-run the container tier.
@@ -54,12 +55,32 @@ des = "0.9"
 md5 = "0.8"
 data-encoding = "2"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+# Secret Store (docs/spec/state-secrets-config.md). aes-gcm 0.10 / hkdf 0.12
+# stay on the sha2 0.10 line used for hashing.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+hkdf = "0.12"
+getrandom = "0.4"
+whoami = { version = "2", default-features = false, features = ["std"] }
+machine-uid = "0.6"
+rpassword = "7"
+nix = { version = "0.32", default-features = false, features = ["user", "fs"] }
+# S3 Source: rusty-s3 signs requests (sans-IO), reqwest sends them over
+# rustls with aws-lc-rs (already in the tree through russh).
+rusty-s3 = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+futures-util = { version = "0.3", default-features = false }
 # Test-only
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
+zip = { version = "9", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The zip writer's CRC-32 runs over every Archive byte; keep it fast in test
+# builds too (the Zip64 tests stream more than 4 GiB).
+[profile.dev.package.crc32fast]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

@@ -29,6 +29,8 @@ pub const PASSWORD: &str = "container-only-password";
 /// The account's writable directory.
 pub const UPLOAD_DIR: &str = "/upload";
 const HOST_KEY: &str = "/config/ssh_host_keys/ssh_host_ed25519_key.pub";
+const SSHD_CONFIG: &str = "/config/sshd/sshd_config";
+const SSHD_PID: &str = "/config/sshd.pid";
 
 pub struct SftpServer {
     container: String,
@@ -211,6 +213,20 @@ impl SftpServer {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Puts `options` (sshd_config lines such as `KexAlgorithms
+    /// curve25519-sha256`) at the top of the server's configuration, where
+    /// they win over later lines, and reloads sshd. Existing connections are
+    /// unaffected; new ones see the options.
+    pub fn configure_sshd(&self, options: &[&str]) {
+        for option in options.iter().rev() {
+            self.exec(&["sed", "-i", &format!("1i {option}"), SSHD_CONFIG]);
+        }
+        // sshd re-executes itself with the new configuration on SIGHUP.
+        self.exec(&["sh", "-c", &format!("kill -HUP \"$(cat {SSHD_PID})\"")]);
+        std::thread::sleep(Duration::from_millis(500));
+        self.wait_until_ready();
     }
 
     fn local(&self, sftp_path: &str) -> String {

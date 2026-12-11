@@ -27,6 +27,13 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# Mozilla's root certificates as data (reached through reqwest's
+# rustls-platform-verifier for the S3 Source). CDLA-Permissive-2.0 is a
+# permissive data licence; allowed for this crate only.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [licenses.private]
 # Workspace crates are not published.
 ignore = true

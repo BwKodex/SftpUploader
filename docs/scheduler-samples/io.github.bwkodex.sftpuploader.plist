@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SftpUploader: launchd sample (macOS). See docs/scheduling.md.
+  Save as /Library/LaunchDaemons/io.github.bwkodex.sftpuploader.plist
+  (owner root:wheel, mode 644), set UserName to the account that runs the
+  uploads, check the binary path, then:
+    sudo plutil -lint /Library/LaunchDaemons/io.github.bwkodex.sftpuploader.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.bwkodex.sftpuploader.plist
+  Starts a Headless Run every day at 02:00 against the default Data Directory
+  (/Users/Shared/SftpUploader); to use another one, add the data-dir
+  option and its path as two more ProgramArguments strings.  The log goes to ~/Library/Logs/SftpUploader of that account.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.bwkodex.sftpuploader</string>
+    <key>UserName</key>
+    <string>sftpuploader</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/sftpuploader</string>
+        <string>--headless</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>2</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

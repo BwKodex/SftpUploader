@@ -1,11 +1,15 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod scheduler_samples;
+pub mod secrets;
+
 use std::io::Write;
 use std::path::Path;
 
 use sftpuploader_core::config::{ConfigInputs, LoadedConfig, Severity, load};
 use sftpuploader_core::run::ExitCode;
+use sftpuploader_engine::data_dir::{self, LockError, RunLock};
 use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{Engine, EngineDeps, FileOutcome, RunEvent, RunRequest, RunResult};
 use time::format_description::well_known::Rfc3339;
@@ -61,19 +65,60 @@ pub fn run_headless_with(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let state = match data_dir.map(StateStore::open_in).transpose() {
-        Ok(state) => state,
-        Err(e) => {
-            let _ = writeln!(stderr, "sftpuploader: {e}");
-            return ExitCode::ConfigError.code();
-        }
+    let target = match data_dir {
+        Some(dir) => DataDir::Given(dir),
+        None => DataDir::None,
     };
+    headless(inputs, deps, target, stdout, stderr)
+}
+
+/// The binary's Headless Run: the Data Directory comes from the
+/// configuration (`--data-dir`, `state.path`, else the OS default) and must
+/// exist; the Run holds its run lock (exit 4 when another Run does).
+pub fn run_headless_shared(
+    inputs: &ConfigInputs,
+    deps: EngineDeps,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    headless(inputs, deps, DataDir::FromConfig, stdout, stderr)
+}
+
+/// Where a Headless Run keeps its Upload State and run lock.
+enum DataDir<'a> {
+    /// Nowhere: no state, no lock (tests and embedders).
+    None,
+    Given(&'a Path),
+    FromConfig,
+}
+
+fn headless(
+    inputs: &ConfigInputs,
+    deps: EngineDeps,
+    data_dir: DataDir<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
     let loaded = load(inputs);
     for problem in loaded.problems() {
         let _ = writeln!(stderr, "sftpuploader: config {problem}");
     }
     let Ok(config) = loaded.into_config() else {
         return ExitCode::ConfigError.code();
+    };
+    let data_dir = match data_dir {
+        DataDir::None => None,
+        DataDir::Given(dir) => Some(dir.to_path_buf()),
+        DataDir::FromConfig => Some(config.data_dir()),
+    };
+    // The lock comes first: the Upload State belongs to whoever holds it.
+    let (lock, state) = match data_dir.as_deref().map(open_data_dir).transpose() {
+        Ok(Some((lock, state))) => (Some(lock), Some(state)),
+        Ok(None) => (None, None),
+        Err((code, message)) => {
+            let _ = writeln!(stderr, "sftpuploader: {message}");
+            return code.code();
+        }
     };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -92,16 +137,112 @@ pub fn run_headless_with(
             engine = engine.with_state(state);
         }
         let mut handle = engine.start(RunRequest::upload(config));
+        let cancel = handle.cancel_token();
+        let signals = tokio::spawn(async move {
+            if interrupted().await {
+                cancel.cancel();
+            }
+        });
         let mut events = handle.events();
         while let Some(event) = events.recv().await {
             log_event(stderr, &event);
         }
+        signals.abort();
         handle.join().await
     });
+    drop(lock);
 
     let _ = writeln!(stdout, "{}", summary_line(&result, None));
     let _ = stdout.flush();
     result.exit_code.code()
+}
+
+/// Takes the run lock of an existing Data Directory and opens its Upload
+/// State.
+fn open_data_dir(dir: &Path) -> Result<(RunLock, StateStore), (ExitCode, String)> {
+    if !dir.is_dir() {
+        return Err((ExitCode::ConfigError, missing_data_dir(dir)));
+    }
+    let lock = RunLock::acquire(dir).map_err(|e| match e {
+        LockError::Held { .. } => (ExitCode::LockHeld, e.to_string()),
+        _ => (ExitCode::ConfigError, e.to_string()),
+    })?;
+    let state = StateStore::open_in(dir).map_err(|e| (ExitCode::ConfigError, e.to_string()))?;
+    Ok((lock, state))
+}
+
+fn missing_data_dir(dir: &Path) -> String {
+    format!(
+        "no Data Directory at {dir}; an administrator creates it once with \
+         `sftpuploader --init-data-dir`, or use `--data-dir <path>` with a directory \
+         this account owns",
+        dir = dir.display()
+    )
+}
+
+/// Resolves when the process is asked to stop: Ctrl+C, or SIGTERM on Unix
+/// (what schedulers send). Never resolves if no handler can be installed.
+async fn interrupted() -> bool {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            return tokio::signal::ctrl_c().await.is_ok();
+        };
+        tokio::select! {
+            ctrl_c = tokio::signal::ctrl_c() => ctrl_c.is_ok(),
+            _ = term.recv() => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.is_ok()
+    }
+}
+
+/// `--init-data-dir`: the administrator step creating the shared Data
+/// Directory (`--data-dir`/`state.path`, else the OS default) for
+/// `state.access_group` (else the OS default group). Exits 2 on failure.
+pub fn init_data_dir(inputs: &ConfigInputs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    let loaded = load(inputs);
+    for problem in loaded.errors() {
+        let _ = writeln!(stderr, "sftpuploader: config {problem}");
+    }
+    let Ok(config) = loaded.into_config() else {
+        return ExitCode::ConfigError.code();
+    };
+    let dir = config.data_dir();
+    let group = config
+        .state
+        .access_group
+        .as_deref()
+        .unwrap_or(data_dir::default_access_group());
+    match data_dir::init_data_dir(&dir, Some(group)) {
+        Ok(()) => {
+            let _ = writeln!(
+                stdout,
+                "Data Directory ready: {} (shared with group {group})",
+                dir.display()
+            );
+            ExitCode::Ok.code()
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "sftpuploader: {e}");
+            ExitCode::ConfigError.code()
+        }
+    }
+}
+
+/// `--list-runs` for the Data Directory the configuration selects.
+pub fn list_runs_with(inputs: &ConfigInputs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    let loaded = load(inputs);
+    for problem in loaded.errors() {
+        let _ = writeln!(stderr, "sftpuploader: config {problem}");
+    }
+    match loaded.into_config() {
+        Ok(config) => list_runs(&config.data_dir(), stdout, stderr),
+        Err(_) => ExitCode::ConfigError.code(),
+    }
 }
 
 /// `--list-runs`: prints the Run History of the Data Directory, newest first,
@@ -109,11 +250,7 @@ pub fn run_headless_with(
 /// Directory or its database cannot be used.
 pub fn list_runs(data_dir: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     if !data_dir.is_dir() {
-        let _ = writeln!(
-            stderr,
-            "sftpuploader: no Data Directory at {}",
-            data_dir.display()
-        );
+        let _ = writeln!(stderr, "sftpuploader: {}", missing_data_dir(data_dir));
         return ExitCode::ConfigError.code();
     }
     let runs = match StateStore::open_in(data_dir).and_then(|store| store.list_runs()) {
@@ -158,6 +295,17 @@ fn log_event(stderr: &mut dyn Write, event: &RunEvent) {
             Some(source) => format!("warning: {source}: {message}"),
             None => format!("warning: {message}"),
         },
+        RunEvent::KexNegotiated {
+            algorithm,
+            post_quantum,
+        } => format!(
+            "key exchange: {algorithm} ({})",
+            if *post_quantum {
+                "post-quantum hybrid"
+            } else {
+                "classical"
+            }
+        ),
         RunEvent::FileOutcome {
             source,
             path,

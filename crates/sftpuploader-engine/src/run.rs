@@ -183,6 +183,15 @@ pub enum RunEvent {
         bytes_sent: Option<u64>,
         upload_time: Option<Duration>,
     },
+    /// An Archive was built in the Staging Folder and is about to upload.
+    #[serde(rename_all = "camelCase")]
+    ArchiveBuilt {
+        source: String,
+        /// Source-relative path of the Archive.
+        path: String,
+        members: u64,
+        bytes: u64,
+    },
     /// A Tool file (the Manifest, the Flat Manifest) changed outcome.
     #[serde(rename_all = "camelCase")]
     ToolFile {
@@ -190,6 +199,13 @@ pub enum RunEvent {
         name: String,
         outcome: FileOutcome,
         reason: Option<String>,
+    },
+    /// The session's key exchange, once connected. `post_quantum` is false
+    /// for a classical exchange (see `sftp.key_exchange`).
+    #[serde(rename_all = "camelCase")]
+    KexNegotiated {
+        algorithm: String,
+        post_quantum: bool,
     },
     #[serde(rename_all = "camelCase")]
     Warning {

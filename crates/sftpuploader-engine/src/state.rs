@@ -40,19 +40,6 @@ pub const DEFAULT_HISTORY_RETENTION: Duration = Duration::from_secs(180 * 24 * 6
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The machine-wide Data Directory's default location on this OS. It is
-/// created by an administrator (`--init-data-dir`), never implicitly.
-pub fn default_data_dir() -> PathBuf {
-    if cfg!(windows) {
-        let base = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-        PathBuf::from(base).join("SftpUploader")
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from("/Users/Shared/SftpUploader")
-    } else {
-        PathBuf::from("/var/lib/sftpuploader")
-    }
-}
-
 /// Forward-only migrations; entry `i` takes the schema from version `i` to
 /// `i + 1`. Never edit a released entry: append a new one.
 const MIGRATIONS: &[&str] = &[
@@ -100,7 +87,22 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (run_id, source, relative_path)
     ) WITHOUT ROWID;
     "#,
+    // 2: in-flight files (for crash recovery) and cancel requests.
+    r#"
+    ALTER TABLE runs ADD COLUMN cancel_requested_ns INTEGER;
+    CREATE TABLE in_flight (
+        run_id        TEXT NOT NULL,
+        source        TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        destination   TEXT NOT NULL,
+        partial_path  TEXT,
+        PRIMARY KEY (run_id, source, relative_path)
+    ) WITHOUT ROWID;
+    "#,
 ];
+
+/// Reason recorded for the in-flight files of an Abandoned Run.
+pub const ABANDONED_REASON: &str = "Run abandoned";
 
 /// Why the Upload State cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +240,30 @@ pub struct RunFileRecord {
     pub upload_time: Option<Duration>,
 }
 
+/// A file a Run has started to upload and not yet delivered. Kept until it
+/// succeeds, so the recovery of a crashed or cancelled Run can retry it and
+/// remove its leftover partial file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlight {
+    /// `host:port` of the SFTP server.
+    pub destination: String,
+    pub source: String,
+    pub relative_path: String,
+    /// The `.part` file on the server (`None` for direct uploads, whose
+    /// target is never deleted).
+    pub partial_path: Option<String>,
+}
+
+/// What [`StateStore::recover_abandoned`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Runs just marked Abandoned.
+    pub abandoned: Vec<RunId>,
+    /// In-flight files of ended Runs (abandoned, cancelled or failed), now
+    /// forgotten: their partial files should be removed, best effort.
+    pub leftovers: Vec<(RunId, InFlight)>,
+}
+
 /// Counters for the scale targets (fewer than one commit per ten files).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StateStats {
@@ -292,6 +318,8 @@ impl StateStore {
     /// A database from a newer tool is refused with [`StateError::TooNew`].
     pub fn open(path: &Path) -> Result<Self, StateError> {
         let mut db = Connection::open(path)?;
+        // Before the -wal and -shm files exist: SQLite gives them this mode.
+        crate::data_dir::share_file(path);
         db.busy_timeout(BUSY_TIMEOUT)?;
         check_version(&db)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -373,6 +401,65 @@ impl StateStore {
     /// Records one file's outcome in a Run.
     pub fn record_run_file(&self, run_id: RunId, file: &RunFileRecord) {
         self.send(Op::Row(Row::RunFile(run_id, file.clone())));
+    }
+
+    /// Records that a running Run is alive at `at` (see
+    /// [`recover_abandoned`](Self::recover_abandoned)).
+    pub fn record_heartbeat(&self, run_id: RunId, at: OffsetDateTime) {
+        self.send(Op::Row(Row::Heartbeat(run_id, at)));
+    }
+
+    /// Records that `run_id` has started uploading a file.
+    pub fn record_in_flight(&self, run_id: RunId, file: &InFlight) {
+        self.send(Op::Row(Row::InFlight(run_id, file.clone())));
+    }
+
+    /// Records that a file is no longer in flight (it was delivered).
+    pub fn clear_in_flight(&self, run_id: RunId, source: &str, relative_path: &str) {
+        self.send(Op::Row(Row::ClearInFlight(
+            run_id,
+            source.to_owned(),
+            relative_path.to_owned(),
+        )));
+    }
+
+    /// Crash recovery; call only while holding the run lock. Marks every
+    /// other Running Run whose last heartbeat (or start) is older than
+    /// `stale_after` before `now` Abandoned: its in-flight files become
+    /// Failed ("Run abandoned") and its totals are counted from its file
+    /// outcomes. Returns those Runs and the in-flight files of every ended
+    /// Run, which are forgotten here so they are cleaned up once.
+    pub async fn recover_abandoned(
+        &self,
+        now: OffsetDateTime,
+        stale_after: Duration,
+        current: RunId,
+    ) -> Result<Recovery, StateError> {
+        let stale = i64::try_from(stale_after.as_nanos()).unwrap_or(i64::MAX);
+        let (reply, done) = oneshot::channel();
+        self.send(Op::Recover {
+            cutoff_ns: nanos(now).unwrap_or(i64::MAX).saturating_sub(stale),
+            current,
+            reply,
+        });
+        done.await.unwrap_or(Err(StateError::WriterGone))
+    }
+
+    /// Asks a Running Run, possibly in another process, to cancel; it sees
+    /// the request within `state.cancel_poll_seconds`. Returns false when no
+    /// such Run is running.
+    pub async fn request_cancel(
+        &self,
+        run_id: RunId,
+        at: OffsetDateTime,
+    ) -> Result<bool, StateError> {
+        let (reply, done) = oneshot::channel();
+        self.send(Op::RequestCancel {
+            run_id,
+            at_ns: nanos(at).unwrap_or(0),
+            reply,
+        });
+        done.await.unwrap_or(Err(StateError::WriterGone))
     }
 
     /// Commits everything queued so far. Returns the first write error since
@@ -491,6 +578,19 @@ impl StateStore {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether someone asked `run_id` to cancel ([`request_cancel`](Self::request_cancel)).
+    pub fn cancel_requested(&self, run_id: RunId) -> Result<bool, StateError> {
+        let db = self.reader()?;
+        Ok(db
+            .query_row(
+                "SELECT cancel_requested_ns IS NOT NULL FROM runs WHERE run_id = ?1",
+                params![run_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// The recorded file outcomes of one Run, by Source then path.
@@ -639,6 +739,16 @@ enum Op {
         before_ns: i64,
         reply: oneshot::Sender<Result<u64, StateError>>,
     },
+    Recover {
+        cutoff_ns: i64,
+        current: RunId,
+        reply: oneshot::Sender<Result<Recovery, StateError>>,
+    },
+    RequestCancel {
+        run_id: RunId,
+        at_ns: i64,
+        reply: oneshot::Sender<Result<bool, StateError>>,
+    },
 }
 
 enum Row {
@@ -651,6 +761,9 @@ enum Row {
     },
     File(FileKey, FileState),
     RunFile(RunId, RunFileRecord),
+    Heartbeat(RunId, OffsetDateTime),
+    InFlight(RunId, InFlight),
+    ClearInFlight(RunId, String, String),
 }
 
 struct Writer {
@@ -696,6 +809,31 @@ impl Writer {
                 Ok(Op::Prune { before_ns, reply }) => {
                     self.commit();
                     let _ = reply.send(self.prune(before_ns));
+                }
+                Ok(Op::Recover {
+                    cutoff_ns,
+                    current,
+                    reply,
+                }) => {
+                    self.commit();
+                    let _ = reply.send(recover(&mut self.db, cutoff_ns, current));
+                }
+                Ok(Op::RequestCancel {
+                    run_id,
+                    at_ns,
+                    reply,
+                }) => {
+                    self.commit();
+                    let result = self
+                        .db
+                        .execute(
+                            "UPDATE runs SET cancel_requested_ns = COALESCE(cancel_requested_ns, ?2) \
+                             WHERE run_id = ?1 AND status = 'running'",
+                            params![run_id.to_string(), at_ns],
+                        )
+                        .map(|n| n > 0)
+                        .map_err(StateError::from);
+                    let _ = reply.send(result);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => self.commit(),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -825,8 +963,95 @@ fn write_batch(db: &mut Connection, rows: Vec<Row>) -> Result<(), StateError> {
                         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 ])?;
             }
+            Row::Heartbeat(run_id, at) => {
+                tx.prepare_cached(
+                    "UPDATE runs SET heartbeat_ns = ?2 WHERE run_id = ?1 AND status = 'running'",
+                )?
+                .execute(params![run_id.to_string(), nanos(at).unwrap_or(0)])?;
+            }
+            Row::InFlight(run_id, file) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO in_flight (run_id, source, relative_path, \
+                     destination, partial_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![
+                    run_id.to_string(),
+                    file.source,
+                    file.relative_path,
+                    file.destination,
+                    file.partial_path,
+                ])?;
+            }
+            Row::ClearInFlight(run_id, source, relative_path) => {
+                tx.prepare_cached(
+                    "DELETE FROM in_flight WHERE run_id = ?1 AND source = ?2 \
+                     AND relative_path = ?3",
+                )?
+                .execute(params![run_id.to_string(), source, relative_path])?;
+            }
         }
     }
     tx.commit()?;
     Ok(())
+}
+
+fn recover(db: &mut Connection, cutoff_ns: i64, current: RunId) -> Result<Recovery, StateError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = current.to_string();
+    let stale: Vec<String> = tx
+        .prepare(
+            "SELECT run_id FROM runs WHERE status = 'running' AND run_id <> ?1 \
+             AND COALESCE(heartbeat_ns, started_ns) < ?2 ORDER BY started_ns, run_id",
+        )?
+        .query_map(params![current, cutoff_ns], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for run_id in &stale {
+        tx.execute(
+            "INSERT OR REPLACE INTO run_files (run_id, source, relative_path, outcome, reason) \
+             SELECT run_id, source, relative_path, 'failed', ?2 FROM in_flight WHERE run_id = ?1",
+            params![run_id, ABANDONED_REASON],
+        )?;
+        tx.execute(
+            "UPDATE runs SET status = 'abandoned', \
+                 finished_ns = COALESCE(heartbeat_ns, started_ns), \
+                 succeeded = (SELECT COUNT(*) FROM run_files \
+                              WHERE run_id = ?1 AND outcome = 'succeeded'), \
+                 failed = (SELECT COUNT(*) FROM run_files \
+                           WHERE run_id = ?1 AND outcome = 'failed') \
+             WHERE run_id = ?1",
+            params![run_id],
+        )?;
+    }
+    // In-flight files of every ended (or vanished) Run.
+    const ENDED: &str = "run_id <> ?1 AND run_id NOT IN \
+                         (SELECT run_id FROM runs WHERE status = 'running')";
+    let leftovers = tx
+        .prepare(&format!(
+            "SELECT run_id, destination, source, relative_path, partial_path FROM in_flight \
+             WHERE {ENDED} ORDER BY run_id, source, relative_path"
+        ))?
+        .query_map(params![current], |row| {
+            Ok((
+                uuid_from(row, 0)?,
+                InFlight {
+                    destination: row.get(1)?,
+                    source: row.get(2)?,
+                    relative_path: row.get(3)?,
+                    partial_path: row.get(4)?,
+                },
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.execute(
+        &format!("DELETE FROM in_flight WHERE {ENDED}"),
+        params![current],
+    )?;
+    tx.commit()?;
+    Ok(Recovery {
+        abandoned: stale
+            .iter()
+            .filter_map(|id| RunId::parse_str(id).ok())
+            .collect(),
+        leftovers,
+    })
 }

@@ -98,7 +98,7 @@ pub fn check_pattern(pattern: &str) -> Result<(), (String, String)> {
     compile(pattern).map(|_| ())
 }
 
-fn compile(pattern: &str) -> Result<regex::Regex, (String, String)> {
+pub(crate) fn compile(pattern: &str) -> Result<regex::Regex, (String, String)> {
     regex::RegexBuilder::new(pattern)
         .case_insensitive(true)
         .build()
@@ -477,6 +477,18 @@ pub(crate) fn check_merged(config: &Config, out: &mut Vec<Problem>) {
                     format!("{path}.rules[{i}].companion"),
                     "only Keep rules use `companion`; it is ignored here",
                 ));
+            }
+            // An invalid pattern is reported by the per-document walk.
+            if rule.kind == RuleKind::Keep
+                && let Some(template) = &rule.companion
+                && let Ok(pattern) = compile(&rule.pattern)
+                && let Err((message, suggestion)) =
+                    crate::packaging::check_companion(template, &pattern)
+            {
+                out.push(
+                    Problem::error(format!("{path}.rules[{i}].companion"), message)
+                        .suggest(suggestion),
+                );
             }
         }
     }
