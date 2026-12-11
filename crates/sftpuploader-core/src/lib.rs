@@ -6,6 +6,7 @@ pub mod hash;
 pub mod manifest;
 pub mod mask;
 pub mod packaging;
+pub mod plan_summary;
 pub mod profile;
 pub mod restore;
 pub mod run;
