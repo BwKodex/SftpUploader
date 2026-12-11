@@ -555,32 +555,23 @@ impl StateStore {
     /// The Run History, newest first.
     pub fn list_runs(&self) -> Result<Vec<RunRecord>, StateError> {
         let db = self.reader()?;
-        let mut stmt = db.prepare(
-            "SELECT run_id, mode, retry_of, started_by, machine, started_ns, finished_ns, \
-                    status, exit_code, succeeded, skipped, failed \
-             FROM runs ORDER BY started_ns DESC, run_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(RunRecord {
-                run_id: uuid_from(row, 0)?,
-                mode: row.get(1)?,
-                retry_of: row
-                    .get::<_, Option<String>>(2)?
-                    .and_then(|s| RunId::parse_str(&s).ok()),
-                started_by: row.get(3)?,
-                machine: row.get(4)?,
-                started_at: time_from(row.get(5)?),
-                finished_at: row.get::<_, Option<i64>>(6)?.map(time_from),
-                status: RunStatus::parse(&row.get::<_, String>(7)?),
-                exit_code: row.get(8)?,
-                totals: Totals {
-                    succeeded: row.get(9)?,
-                    skipped: row.get(10)?,
-                    failed: row.get(11)?,
-                },
-            })
-        })?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs ORDER BY started_ns DESC, run_id"
+        ))?;
+        let rows = stmt.query_map([], run_record_from)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One Run of the Run History, if it is there.
+    pub fn run(&self, run_id: RunId) -> Result<Option<RunRecord>, StateError> {
+        let db = self.reader()?;
+        Ok(db
+            .query_row(
+                &format!("SELECT {RUN_COLUMNS} FROM runs WHERE run_id = ?1"),
+                params![run_id.to_string()],
+                run_record_from,
+            )
+            .optional()?)
     }
 
     /// Whether someone asked `run_id` to cancel ([`request_cancel`](Self::request_cancel)).
@@ -621,6 +612,30 @@ impl StateStore {
         });
         Ok(files)
     }
+}
+
+const RUN_COLUMNS: &str = "run_id, mode, retry_of, started_by, machine, started_ns, \
+                           finished_ns, status, exit_code, succeeded, skipped, failed";
+
+fn run_record_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord {
+        run_id: uuid_from(row, 0)?,
+        mode: row.get(1)?,
+        retry_of: row
+            .get::<_, Option<String>>(2)?
+            .and_then(|s| RunId::parse_str(&s).ok()),
+        started_by: row.get(3)?,
+        machine: row.get(4)?,
+        started_at: time_from(row.get(5)?),
+        finished_at: row.get::<_, Option<i64>>(6)?.map(time_from),
+        status: RunStatus::parse(&row.get::<_, String>(7)?),
+        exit_code: row.get(8)?,
+        totals: Totals {
+            succeeded: row.get(9)?,
+            skipped: row.get(10)?,
+            failed: row.get(11)?,
+        },
+    })
 }
 
 /// A digest of an Archive's member list (paths, sizes, hashes), independent

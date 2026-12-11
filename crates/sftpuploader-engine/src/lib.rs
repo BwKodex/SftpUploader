@@ -17,12 +17,14 @@ mod run;
 pub mod s3;
 pub mod secrets;
 pub mod sftp;
+mod sftp_keys;
 pub mod source;
 pub mod state;
+mod verify;
 
 pub use run::{
-    ActiveTransfer, Engine, EngineDeps, Phase, ProgressSnapshot, ProgressWatch, RunEvent,
-    RunEvents, RunHandle, RunId, RunMode, RunRequest, RunResult, SourceSelection, Totals,
+    ActiveTransfer, Engine, EngineDeps, HistoryError, Phase, ProgressSnapshot, ProgressWatch,
+    RunEvent, RunEvents, RunHandle, RunId, RunMode, RunRequest, RunResult, SourceSelection, Totals,
 };
 pub use sftpuploader_core::TOOL_VERSION;
 pub use sftpuploader_core::run::{ExitCode, FileOutcome};

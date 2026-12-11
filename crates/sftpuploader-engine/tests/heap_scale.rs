@@ -15,14 +15,16 @@ use async_trait::async_trait;
 use peak_alloc::PeakAlloc;
 use sftpuploader_core::config::{Config, SftpConfig, SourceConfig};
 use sftpuploader_engine::fakes::{FakeClock, FakeSecrets};
-use sftpuploader_engine::remote::{AckedBytes, Remote, RemoteError, RemoteFileInfo, RemoteSession};
+use sftpuploader_engine::remote::{
+    AckedBytes, CommandOutput, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
+};
 use sftpuploader_engine::secrets::SecretProvider;
 use sftpuploader_engine::source::{Source, SourceError, SourceFactory, SourceFile};
 use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{Engine, EngineDeps, ExitCode, RunRequest, RunResult};
 use time::OffsetDateTime;
 use time::macros::datetime;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 #[global_allocator]
 static HEAP: PeakAlloc = PeakAlloc;
@@ -163,6 +165,21 @@ impl RemoteSession for NullRemote {
 
     async fn stat(&mut self, _path: &str) -> Result<Option<RemoteFileInfo>, RemoteError> {
         Ok(None)
+    }
+
+    async fn read(
+        &mut self,
+        _path: &str,
+        _sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError> {
+        Err(RemoteError::denied("keeps nothing"))
+    }
+
+    async fn run_command(&mut self, _command: &str) -> Result<CommandOutput, RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "no commands",
+        ))
     }
 }
 
