@@ -240,8 +240,9 @@ impl Run {
     /// Decides per listed file whether it is already delivered unchanged.
     /// Same size and modified time: skip. Same size, other modified time:
     /// hash it and skip if the content is the same (the new modified time is
-    /// recorded). Anything else uploads. Files not `wanted` (by a Retry) are
-    /// hashed without events.
+    /// recorded). With `upload.rehash_all` every same-size file is hashed.
+    /// Anything else uploads. Files not `wanted` (by a Retry) are hashed
+    /// without events.
     pub(super) async fn plan(
         &self,
         name: &str,
@@ -268,12 +269,13 @@ impl Run {
             HashMap::new()
         });
 
+        let rehash_all = self.config.upload.rehash_all;
         let mut plans = Vec::with_capacity(files.len());
         for file in files {
             self.check_cancelled()?;
             let plan = match known.get(&file.relative_path) {
                 Some(stored) if stored.kind == StoredKind::File && stored.size == file.size => {
-                    if stored.modified == Some(file.modified) {
+                    if stored.modified == Some(file.modified) && !rehash_all {
                         Plan::Skip(stored_node(file, stored))
                     } else if self
                         .same_content(name, source, file, stored, !wanted(&file.relative_path))

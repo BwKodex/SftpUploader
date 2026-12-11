@@ -339,3 +339,64 @@ async fn run_history_past_its_retention_is_pruned_when_a_run_starts() {
     assert_eq!(ids, vec![recent.run_id]);
     assert_ne!(old.run_id, recent.run_id);
 }
+
+const REHASH_ALL: &str = r#"
+[sftp]
+host = "sftp.example.invalid"
+remote_root = "/upload"
+
+[upload]
+rehash_all = true
+
+[[source]]
+name = "alpha"
+"#;
+
+fn hashed(events: &[RunEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::FileOutcome {
+                path,
+                outcome: FileOutcome::Hashing,
+                ..
+            } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn rehash_all_catches_a_same_size_change_that_kept_its_modified_time() {
+    let world = World::new();
+    world.run().await;
+    // Same size, same modified time, other content.
+    world
+        .source
+        .set_file("hello.txt", b"HELLO WORLD", FAKE_MODIFIED);
+
+    let (plain, events) = world.run().await;
+    assert_eq!(plain.totals.skipped, 2, "size and time alone miss it");
+    assert!(uploads(&events).is_empty());
+
+    let (rehashed, events) = world.run_config(REHASH_ALL).await;
+    assert_eq!(rehashed.exit_code, ExitCode::Ok);
+    assert_eq!(uploads(&events), ["hello.txt"]);
+    assert_eq!(
+        hashed(&events),
+        ["hello.txt", "sub/b.bin"],
+        "every same-size file is hashed"
+    );
+    assert_eq!(
+        world.remote.object("/upload/alpha/hello.txt").unwrap(),
+        b"HELLO WORLD"
+    );
+    assert_eq!(
+        rehashed.totals,
+        Totals {
+            succeeded: 1,
+            skipped: 1,
+            failed: 0
+        }
+    );
+}
