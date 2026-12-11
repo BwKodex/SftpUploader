@@ -54,6 +54,31 @@ pub const TIP_SETTINGS: TipText = TipText {
     text: "The configuration: Destination, Secrets, Sources, rules, packaging profiles, Upload, Manifest, Data Directory, Reports and logs.",
 };
 
+pub const TIP_SETTINGS_DESTINATION: TipText = TipText {
+    title: "Destination",
+    text: "The SFTP server every Run uploads to. Leave the host key fingerprint empty to be asked on the first connection; the key you trust is saved for your account. F5 checks the connection with the settings as edited.",
+};
+
+pub const TIP_SETTINGS_SECRETS: TipText = TipText {
+    title: "Secrets",
+    text: "Passwords and keys, by name and state only: values are never shown. Enter stores a value in this account's Secret Store, Delete clears it. A Secret from the environment wins over the store.",
+};
+
+pub const TIP_SETTINGS_SOURCES: TipText = TipText {
+    title: "Sources",
+    text: "The folders and buckets a Run uploads. Everyone may add Sources of their own; machine Sources can be removed only when the Machine Config is writable. Edits to a read-only Machine Config become your overrides: Delete reverts one. Patterns are checked as you type and show how many files they match, never their names.",
+};
+
+pub const TIP_SETTINGS_PROFILES: TipText = TipText {
+    title: "Packaging profiles",
+    text: "Shared packaging rules and patterns that Sources name. A read-only machine profile is edited by duplicating it (D) into your own folder. A profile in use cannot be deleted. Saving bumps its version.",
+};
+
+pub const TIP_RULE_KINDS: TipText = TipText {
+    title: "Rule kinds",
+    text: "Ignore: matching files are skipped. Keep: matching files go up as-is even under the archive policy. Archive: matching files are packed into a zip named after the rule. Machine rules come first, then yours; patterns match the Source-relative path, case-insensitive.",
+};
+
 /// The tip as the shell shows it.
 pub fn tip(text: TipText) -> Tip {
     Tip {

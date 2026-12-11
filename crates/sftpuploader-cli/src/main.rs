@@ -22,7 +22,7 @@ use sftpuploader_engine::{EngineDeps, RunId};
 /// Configuration or environment error (docs/spec/parity-and-cli.md).
 const EXIT_CONFIG: u8 = 2;
 const USAGE: &str = "Usage: sftpuploader [--version] [--help] \
-                     [--headless | --dry-run [--strict] [--report <path>] | --tui \
+                     [--headless | --dry-run [--strict] [--report <path>] | --tui | --configure \
                      | --retry-failed <run-id> | --validate-config | --list-runs \
                      | --init-data-dir | --list-secrets | --set-secret <name> | --clear-secret <name>] \
                      [--source <name>[=<path>]]... \
@@ -41,6 +41,7 @@ struct Args {
     sources: Vec<SourceArg>,
     retry_failed: Option<String>,
     tui: bool,
+    configure: bool,
     validate_config: bool,
     list_runs: bool,
     init_data_dir: bool,
@@ -65,6 +66,7 @@ fn parse(args: &[String]) -> Option<Args> {
             "--source" => parsed.sources.push(SourceArg::parse(iter.next()?)),
             "--retry-failed" => parsed.retry_failed = Some(iter.next()?.clone()),
             "--tui" => parsed.tui = true,
+            "--configure" => parsed.configure = true,
             "--validate-config" => parsed.validate_config = true,
             "--list-runs" => parsed.list_runs = true,
             "--init-data-dir" => parsed.init_data_dir = true,
@@ -93,6 +95,7 @@ fn parse(args: &[String]) -> Option<Args> {
         parsed.dry_run,
         parsed.retry_failed.is_some(),
         parsed.tui,
+        parsed.configure,
         parsed.validate_config,
         parsed.list_runs,
         parsed.init_data_dir,
@@ -179,13 +182,21 @@ fn run() -> u8 {
         return EXIT_CONFIG;
     };
     let inputs = parsed.config_inputs();
-    if parsed.tui {
-        tui_logging(&inputs);
+    if parsed.tui || parsed.configure {
+        let redactor = tui_logging(&inputs);
+        // `--configure` opens Settings directly.
+        let page = if parsed.configure {
+            sftpuploader_cli::tui::PageId::Settings
+        } else {
+            sftpuploader_cli::tui::PageId::Upload
+        };
         // The terminal UI owns the terminal: nothing goes to stdout.
         let code = sftpuploader_cli::tui::run_tui(
             inputs,
             deps(),
-            sftpuploader_cli::tui::PageId::Upload,
+            LayeredSecrets::from_process().0,
+            redactor,
+            page,
             &mut std::io::stderr(),
         );
         return code;
@@ -266,16 +277,17 @@ fn secrets_action(parsed: &Args, inputs: &ConfigInputs) -> Option<u8> {
 
 /// The terminal UI logs to its file only (never stdout or stderr); its pane
 /// shows the Run events itself. A broken configuration leaves the defaults.
-fn tui_logging(inputs: &ConfigInputs) {
+fn tui_logging(inputs: &ConfigInputs) -> Option<Redactor> {
     let loaded = sftpuploader_core::config::load(inputs);
     let default = sftpuploader_core::config::Config::default();
     let config = loaded.config().unwrap_or(&default);
     let env = |name: &str| std::env::var(name).ok();
     let redactor = Redactor::for_secrets(&LayeredSecrets::from_process().0, loaded.config());
     let setup = LogSetup::from_config(Surface::Tui, config, &env)
-        .redactor(redactor)
+        .redactor(redactor.clone())
         .no_pane();
     if let Ok(logging) = setup.build() {
         let _ = logging.install_global();
     }
+    Some(redactor)
 }

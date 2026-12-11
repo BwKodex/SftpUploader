@@ -18,6 +18,10 @@ struct Session {
 }
 
 fn spawn(cols: u16, rows: u16) -> Session {
+    spawn_with("--tui", cols, rows)
+}
+
+fn spawn_with(action: &str, cols: u16, rows: u16) -> Session {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().join("data");
     let state = home.path().join("state");
@@ -43,12 +47,13 @@ fn spawn(cols: u16, rows: u16) -> Session {
         })
         .unwrap();
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sftpuploader"));
-    command.args(["--tui", "--config"]);
+    command.args([action, "--config"]);
     command.arg(&config);
     command.arg("--data-dir");
     command.arg(&state);
     command.env_clear();
     command.env("HOME", home.path());
+    command.env("SFTPUPLOADER_LOGGING__DIRECTORY", home.path().join("logs"));
     command.env("TERM", "xterm-256color");
     command.env("LANG", "en_US.UTF-8");
     if let Ok(path) = std::env::var("PATH") {
@@ -134,6 +139,21 @@ fn opens_upload_and_quits_on_ctrl_q() {
         "Source row: {}",
         session.text()
     );
+    session.writer.write_all(b"\x11").unwrap(); // Ctrl+Q
+    session.writer.flush().unwrap();
+    let status = session.wait_exit();
+    assert_eq!(status.exit_code(), 0, "output: {}", session.text());
+}
+
+#[test]
+fn configure_opens_settings_directly() {
+    let mut session = spawn_with("--configure", 80, 24);
+    assert!(
+        session.wait_for_text("Destination"),
+        "Settings: {}",
+        session.text()
+    );
+    assert!(session.wait_for_text("sftp.host"), "{}", session.text());
     session.writer.write_all(b"\x11").unwrap(); // Ctrl+Q
     session.writer.flush().unwrap();
     let status = session.wait_exit();

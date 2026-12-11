@@ -144,31 +144,16 @@ pub fn list_secrets(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let mut listed = vec![
-        names::SFTP_PASSWORD.to_string(),
-        names::SFTP_KEY_PASSPHRASE.to_string(),
-    ];
-    for source in config.iter().flat_map(|c| c.source.iter()) {
-        if source.source_type == SourceType::S3 {
-            listed.push(names::s3_access_key(&source.name));
-            listed.push(names::s3_secret_key(&source.name));
-        }
-    }
     if let Some(problem) = problem {
         let _ = writeln!(
             stderr,
             "warning: cannot use the Secret Store ({problem}); listing the environment only"
         );
     }
-    match secrets.store().map(SecretStore::names) {
-        Some(Ok(stored)) => listed.extend(stored),
-        Some(Err(e)) => {
-            let _ = writeln!(stderr, "warning: {e}");
-        }
-        None => {}
+    let (listed, warning) = secret_names(secrets, config);
+    if let Some(warning) = warning {
+        let _ = writeln!(stderr, "warning: {warning}");
     }
-    let mut seen = std::collections::HashSet::new();
-    listed.retain(|name| seen.insert(name.clone()));
 
     let _ = writeln!(stdout, "name\tstate\tsource");
     for name in listed {
@@ -186,4 +171,32 @@ pub fn list_secrets(
         let _ = writeln!(stdout, "{name}\t{state}\t{source}");
     }
     EXIT_OK
+}
+
+/// The Secret names to list: both SFTP names, the two keys of each S3
+/// Source in `config`, then any other stored name. The warning says why
+/// the store could not be listed.
+pub fn secret_names(
+    secrets: &LayeredSecrets,
+    config: Option<&Config>,
+) -> (Vec<String>, Option<String>) {
+    let mut listed = vec![
+        names::SFTP_PASSWORD.to_string(),
+        names::SFTP_KEY_PASSPHRASE.to_string(),
+    ];
+    for source in config.iter().flat_map(|c| c.source.iter()) {
+        if source.source_type == SourceType::S3 {
+            listed.push(names::s3_access_key(&source.name));
+            listed.push(names::s3_secret_key(&source.name));
+        }
+    }
+    let mut warning = None;
+    match secrets.store().map(SecretStore::names) {
+        Some(Ok(stored)) => listed.extend(stored),
+        Some(Err(e)) => warning = Some(e.to_string()),
+        None => {}
+    }
+    let mut seen = std::collections::HashSet::new();
+    listed.retain(|name| seen.insert(name.clone()));
+    (listed, warning)
 }

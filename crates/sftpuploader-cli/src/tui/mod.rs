@@ -23,16 +23,22 @@ use ratatui::crossterm::event;
 use sftpuploader_core::config::ConfigInputs;
 use sftpuploader_core::run::ExitCode;
 use sftpuploader_engine::EngineDeps;
+use sftpuploader_engine::logging::Redactor;
+use sftpuploader_engine::secrets::LayeredSecrets;
 
 pub use app::{Tui, TuiSetup};
 pub use pages::PageId;
 pub use theme::Theme;
 
-/// What every page shares: the theme, the Run controls and the log.
+/// What every page shares: the theme, the Run controls, the log and the
+/// Secrets (names and states for Settings; values never leave the store).
 pub struct Context {
     pub theme: Theme,
     pub runner: runner::Runner,
     pub log: log::Log,
+    pub secrets: LayeredSecrets,
+    /// The log redactor, refreshed after a Secret is set.
+    pub redactor: Option<Redactor>,
 }
 
 /// How often the screen is redrawn while nothing happens (progress arrives
@@ -45,6 +51,8 @@ const FRAME: Duration = Duration::from_millis(100);
 pub fn run_tui(
     inputs: ConfigInputs,
     deps: EngineDeps,
+    secrets: LayeredSecrets,
+    redactor: Option<Redactor>,
     start_page: PageId,
     stderr: &mut dyn std::io::Write,
 ) -> u8 {
@@ -72,6 +80,8 @@ pub fn run_tui(
     let mut tui = Tui::new(TuiSetup {
         inputs,
         deps,
+        secrets,
+        redactor,
         runtime: runtime.handle().clone(),
         theme: Theme::from_process(),
         start_page,

@@ -16,6 +16,7 @@ use sftpuploader_core::config::{ConfigInputs, FlagSetting};
 use sftpuploader_engine::EngineDeps;
 use sftpuploader_engine::clock::SystemClock;
 use sftpuploader_engine::fakes::{FakeRemote, FakeSecrets};
+use sftpuploader_engine::secrets::{LayeredSecrets, SecretStore, StoreIdentity};
 use sftpuploader_engine::source::DefaultSourceFactory;
 
 pub struct Fixture {
@@ -33,6 +34,16 @@ pub struct Fixture {
 /// Source `alpha` (three files, `zz-fail.txt` fails to upload) and a
 /// disabled Source `beta`, with an existing Data Directory.
 pub fn fixture(theme: Theme, size: (u16, u16)) -> Fixture {
+    fixture_with(theme, size, |_| {})
+}
+
+/// [`fixture`], calling `prepare` with the Machine Config path before the
+/// terminal UI starts.
+pub fn fixture_with(
+    theme: Theme,
+    size: (u16, u16),
+    prepare: impl FnOnce(&std::path::Path),
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(data.join("sub")).unwrap();
@@ -69,6 +80,7 @@ pub fn fixture(theme: Theme, size: (u16, u16)) -> Fixture {
             value: state.to_string_lossy().into_owned(),
         }],
     };
+    prepare(&config);
     let remote = FakeRemote::new();
     remote.fail_uploads_to("/upload/alpha/zz-fail.txt", "disk quota exceeded");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -77,6 +89,14 @@ pub fn fixture(theme: Theme, size: (u16, u16)) -> Fixture {
         .unwrap();
     let tui = Tui::new(TuiSetup {
         inputs,
+        redactor: None,
+        secrets: LayeredSecrets::new(
+            Vec::new(),
+            Some(SecretStore::open(
+                dir.path().join("account"),
+                StoreIdentity::new("test-machine", "tester"),
+            )),
+        ),
         deps: EngineDeps {
             remote: Arc::new(remote.clone()),
             sources: Arc::new(DefaultSourceFactory),

@@ -1,11 +1,10 @@
 //! The pages behind the tab bar. Each page is one module implementing
 //! [`Page`]; [`super::app::Tui::new`] builds the list from [`build`], so a
-//! page can be replaced (Settings is a placeholder until its ticket)
-//! without touching the shell or the other pages.
+//! page can be replaced without touching the shell or the other pages.
 
 pub mod help;
 pub mod history;
-mod placeholder;
+pub mod settings;
 pub mod upload;
 
 use ratatui::Frame;
@@ -101,7 +100,7 @@ pub fn build(ctx: &Context) -> Vec<Box<dyn Page>> {
     let mut pages: Vec<Box<dyn Page>> = vec![
         Box::new(upload::UploadPage::new(ctx)),
         Box::new(history::HistoryPage::new()),
-        Box::new(placeholder::Placeholder(PageId::Settings)),
+        Box::new(settings::SettingsPage::new(ctx)),
     ];
     let keys: Vec<_> = pages.iter().map(|p| (p.id(), p.key_hints())).collect();
     pages.push(Box::new(help::HelpPage::new(&keys)));

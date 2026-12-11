@@ -110,6 +110,35 @@ impl Runner {
         self.generation
     }
 
+    /// Checks the connection to `config`'s Destination on the runtime
+    /// (connect, authenticate, pin check, disconnect). The answer arrives
+    /// on the returned channel: Ok(what) or Err(why).
+    pub fn check_connection(
+        &self,
+        config: &Config,
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sftp = config.sftp.clone();
+        let remote = self.deps.remote.clone();
+        let secrets = self.deps.secrets.clone();
+        let timeout = std::time::Duration::from_secs(sftp.connect_timeout_seconds.max(1) + 5);
+        self.runtime.spawn(async move {
+            let target = format!(
+                "{}:{}",
+                sftp.host.as_deref().unwrap_or("(no host)"),
+                sftp.port
+            );
+            let result = match tokio::time::timeout(timeout, remote.connect(&sftp, &*secrets)).await
+            {
+                Ok(Ok(_session)) => Ok(format!("connected to {target}")),
+                Ok(Err(e)) => Err(format!("cannot connect to {target}: {e}")),
+                Err(_) => Err(format!("cannot connect to {target}: timed out")),
+            };
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
     /// The host-key question the active Run waits on, if any.
     pub fn host_key_question(&self) -> Option<HostKeyQuestion> {
         self.host_keys.pending()

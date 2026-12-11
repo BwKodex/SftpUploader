@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use sftpuploader_core::config::ConfigInputs;
+use sftpuploader_engine::secrets::LayeredSecrets;
 use sftpuploader_engine::{EngineDeps, RunEvent};
 
 use super::Context;
@@ -23,6 +24,10 @@ pub struct TuiSetup {
     /// Where the configuration comes from (`--config`, `--data-dir`, ...).
     pub inputs: ConfigInputs,
     pub deps: EngineDeps,
+    /// The Secrets the Settings page lists, sets and clears.
+    pub secrets: LayeredSecrets,
+    /// The log redactor to refresh after a Secret is set.
+    pub redactor: Option<sftpuploader_engine::logging::Redactor>,
     /// The runtime Runs execute on. The terminal UI itself stays on its
     /// own (non-async) thread.
     pub runtime: tokio::runtime::Handle,
@@ -70,6 +75,8 @@ impl Tui {
             theme: setup.theme,
             runner,
             log,
+            secrets: setup.secrets,
+            redactor: setup.redactor,
         };
         let pages = pages::build(&ctx);
         Tui {
