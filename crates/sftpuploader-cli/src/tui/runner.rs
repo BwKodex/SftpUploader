@@ -2,8 +2,12 @@
 //! holds the run lock of the Data Directory while it runs, like a Headless
 //! Run. Every page reaches it through [`super::Context`].
 
+use std::sync::Arc;
+
+use sftpuploader_core::config::edit::SettingsEditor;
 use sftpuploader_core::config::{Config, ConfigInputs, Severity, load};
 use sftpuploader_engine::data_dir::RunLock;
+use sftpuploader_engine::host_key::{HostKeyDecision, HostKeyPrompts, HostKeyQuestion};
 use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{
     Engine, EngineDeps, ProgressSnapshot, ProgressWatch, RunEvent, RunEvents, RunHandle, RunId,
@@ -11,6 +15,19 @@ use sftpuploader_engine::{
 };
 
 use super::log::Log;
+
+/// Saves an accepted host key through the settings editor, into the User
+/// Overrides (a per-user choice).
+fn save_host_key(inputs: &ConfigInputs, fingerprint: &str) -> Result<(), String> {
+    let mut editor = SettingsEditor::open(inputs).map_err(|e| e.to_string())?;
+    editor
+        .set_for_user(
+            "sftp.host_key_fingerprint",
+            toml::Value::String(fingerprint.to_owned()),
+        )
+        .map_err(|e| e.to_string())?;
+    editor.save().map(|_| ()).map_err(|e| e.to_string())
+}
 
 /// A Run that has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +53,10 @@ pub struct Runner {
     config: Option<Config>,
     active: Option<ActiveRun>,
     last: Option<FinishedRun>,
+    /// Where a Run parks its first-connection host-key question.
+    host_keys: HostKeyPrompts,
+    /// Bumped on every configuration reload (Settings reopens on it).
+    generation: u64,
 }
 
 impl Runner {
@@ -53,6 +74,8 @@ impl Runner {
             config: None,
             active: None,
             last: None,
+            host_keys: HostKeyPrompts::new(),
+            generation: 0,
         };
         runner.reload_config(log);
         runner
@@ -79,6 +102,78 @@ impl Runner {
             }
         }
         self.config = loaded.into_config().ok();
+        self.generation += 1;
+    }
+
+    /// Changes each time the configuration is loaded again.
+    pub fn config_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Checks the connection to `config`'s Destination on the runtime
+    /// (connect, authenticate, pin check, disconnect). The answer arrives
+    /// on the returned channel: Ok(what) or Err(why).
+    pub fn check_connection(
+        &self,
+        config: &Config,
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sftp = config.sftp.clone();
+        let remote = self.deps.remote.clone();
+        let secrets = self.deps.secrets.clone();
+        let timeout = std::time::Duration::from_secs(sftp.connect_timeout_seconds.max(1) + 5);
+        self.runtime.spawn(async move {
+            let target = format!(
+                "{}:{}",
+                sftp.host.as_deref().unwrap_or("(no host)"),
+                sftp.port
+            );
+            let result = match tokio::time::timeout(timeout, remote.connect(&sftp, &*secrets)).await
+            {
+                Ok(Ok(_session)) => Ok(format!("connected to {target}")),
+                Ok(Err(e)) => Err(format!("cannot connect to {target}: {e}")),
+                Err(_) => Err(format!("cannot connect to {target}: timed out")),
+            };
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    /// The host-key question the active Run waits on, if any.
+    pub fn host_key_question(&self) -> Option<HostKeyQuestion> {
+        self.host_keys.pending()
+    }
+
+    /// Answers the host-key question. Accepted keys are saved as
+    /// `sftp.host_key_fingerprint` in this account's User Overrides (the
+    /// Run itself goes on either way); a failed save goes to `log`.
+    pub fn answer_host_key(&mut self, accept: bool, log: &mut Log) {
+        let Some(question) = self.host_keys.pending() else {
+            return;
+        };
+        if accept {
+            match save_host_key(&self.inputs, &question.sha256) {
+                Ok(()) => {
+                    log.info(format!(
+                        "trusted host key {} of {}; saved to your User Overrides",
+                        question.sha256, question.host
+                    ));
+                    self.reload_config(log);
+                }
+                Err(message) => log.error(format!(
+                    "trusted host key {} for this Run only: {message}",
+                    question.sha256
+                )),
+            }
+        } else {
+            log.warn(format!("host key {} rejected", question.sha256));
+        }
+        let decision = if accept {
+            HostKeyDecision::Accept
+        } else {
+            HostKeyDecision::Reject
+        };
+        self.host_keys.answer(question.run_id, decision);
     }
 
     pub fn is_running(&self) -> bool {
@@ -151,7 +246,9 @@ impl Runner {
             }
         };
         let _runtime = self.runtime.enter();
-        let engine = Engine::new(self.deps.clone()).with_state(state);
+        let engine = Engine::new(self.deps.clone())
+            .with_state(state)
+            .with_host_key_decider(Arc::new(self.host_keys.clone()));
         let mut handle = engine.start(RunRequest {
             config,
             mode: mode.clone(),

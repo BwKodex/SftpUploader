@@ -152,7 +152,7 @@ fn function_keys_switch_pages() {
         assert_eq!(f.tui.current_page(), page);
     }
     f.key(KeyCode::F(11));
-    insta::assert_snapshot!("settings_placeholder_80x24", f.screen(80, 24));
+    assert!(f.screen(80, 24).contains("Destination"));
 }
 
 #[test]

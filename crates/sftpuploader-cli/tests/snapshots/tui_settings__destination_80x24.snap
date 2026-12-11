@@ -1,0 +1,28 @@
+---
+source: crates/sftpuploader-cli/tests/tui_settings.rs
+expression: screen
+---
+ F9 Upload   F10 History   F11 Settings   F12 Help                 SftpUploader 
+┌ Settings ────────┐┌ Destination ─────────────────────────────────────────────┐
+│ Destination      ││sftp.host                     sftp.example.invalid        │
+│ Secrets          ││sftp.port                     22  default                 │
+│ Sources          ││sftp.username                 tester                      │
+│ Profiles         ││sftp.auth_method              password  default           │
+│ Upload           ││sftp.private_key_path         (not set)  default          │
+│ Manifest         ││sftp.host_key_fingerprint     (not set)  default          │
+│ Data Directory   ││sftp.remote_root              /upload                     │
+│ Reports and logs ││sftp.remote_access            auto  default               │
+│                  ││sftp.upload_strategy          part_then_rename  default   │
+│                  ││sftp.connect_timeout_seconds  30  default                 │
+│                  ││sftp.keep_alive_seconds       30  default                 │
+│                  ││sftp.key_exchange             prefer  default             │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││sftp.host: from Machine Config; edits go to Machine Config│
+└──────────────────┘└──────────────────────────────────────────────────────────┘
+edits go to the Machine Config                                                  
+                                                                                
+^Q quit  ? help  ^S save  ^R discard  F4 issues  F5 connect  ^PgUp/Dn section  E
