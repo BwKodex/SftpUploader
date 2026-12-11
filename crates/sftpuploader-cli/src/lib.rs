@@ -1,6 +1,8 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod secrets;
+
 use std::io::Write;
 use std::path::Path;
 
@@ -158,6 +160,17 @@ fn log_event(stderr: &mut dyn Write, event: &RunEvent) {
             Some(source) => format!("warning: {source}: {message}"),
             None => format!("warning: {message}"),
         },
+        RunEvent::KexNegotiated {
+            algorithm,
+            post_quantum,
+        } => format!(
+            "key exchange: {algorithm} ({})",
+            if *post_quantum {
+                "post-quantum hybrid"
+            } else {
+                "classical"
+            }
+        ),
         RunEvent::FileOutcome {
             source,
             path,

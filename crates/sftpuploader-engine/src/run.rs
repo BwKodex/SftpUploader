@@ -200,6 +200,13 @@ pub enum RunEvent {
         outcome: FileOutcome,
         reason: Option<String>,
     },
+    /// The session's key exchange, once connected. `post_quantum` is false
+    /// for a classical exchange (see `sftp.key_exchange`).
+    #[serde(rename_all = "camelCase")]
+    KexNegotiated {
+        algorithm: String,
+        post_quantum: bool,
+    },
     #[serde(rename_all = "camelCase")]
     Warning {
         source: Option<String>,

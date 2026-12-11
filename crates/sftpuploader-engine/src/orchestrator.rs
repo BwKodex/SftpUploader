@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sftpuploader_core::archive::{NameContext, Plan as ArchivePlan, PlanFile, PlannedArchive};
-use sftpuploader_core::config::{Config, SourceConfig, UploadStrategy, join_remote};
+use sftpuploader_core::config::{Config, KeyExchange, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
     ManifestHeader, ManifestNode, Problem, RunKind, compare_paths, write_manifest,
 };
@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::archives::{self, BuiltArchive, Staging};
 use crate::hashing::HashingReader;
 use crate::meter::Meter;
-use crate::remote::{AckedBytes, RemoteError, RemoteSession};
+use crate::remote::{AckedBytes, RemoteError, RemoteSession, is_post_quantum_kex};
 use crate::run::{
     EngineDeps, Phase, ProgressSnapshot, RunEvent, RunId, RunMode, RunRequest, RunResult,
     SourceSelection, Totals,
@@ -134,6 +134,29 @@ impl Run {
         });
     }
 
+    /// Records the session's key exchange and, under `key_exchange =
+    /// "prefer"`, warns when it is classical.
+    fn report_key_exchange(&self, session: &dyn RemoteSession) {
+        let Some(algorithm) = session.key_exchange() else {
+            return;
+        };
+        let post_quantum = is_post_quantum_kex(&algorithm);
+        if !post_quantum && self.config.sftp.key_exchange == KeyExchange::Prefer {
+            self.warn(
+                None,
+                format!(
+                    "the session uses the classical key exchange {algorithm}: the server \
+                     offers no hybrid post-quantum key exchange, so recorded traffic could \
+                     be decrypted later"
+                ),
+            );
+        }
+        self.emit(RunEvent::KexNegotiated {
+            algorithm,
+            post_quantum,
+        });
+    }
+
     fn phase(&self, phase: Phase, source: Option<&str>) {
         self.meter.phase(phase, source);
         self.emit(RunEvent::Phase {
@@ -238,6 +261,7 @@ impl Run {
                 Stop::Exit(ExitCode::ConnectFailed)
             })?,
         };
+        self.report_key_exchange(session.as_ref());
 
         for (config, source) in sources {
             self.check_cancelled()?;
