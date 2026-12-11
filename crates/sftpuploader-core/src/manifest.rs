@@ -77,7 +77,14 @@ pub struct ArchiveMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
     File,
-    Archive { members: Vec<ArchiveMember> },
+    Archive {
+        members: Vec<ArchiveMember>,
+        /// The Archive Rule that selected the members (Manifest `rule`).
+        rule: Option<String>,
+        /// Legacy `per_directory` Archives: the directory prefix the entry
+        /// names are relative to (Manifest `entryBase`).
+        entry_base: Option<String>,
+    },
 }
 
 /// An object physically on the server: a plain file or an Archive.
@@ -114,9 +121,30 @@ impl ManifestNode {
         members: Vec<ArchiveMember>,
     ) -> Self {
         Self {
-            kind: NodeKind::Archive { members },
+            kind: NodeKind::Archive {
+                members,
+                rule: None,
+                entry_base: None,
+            },
             ..Self::file(path, size, sha256)
         }
+    }
+
+    /// Records the Archive Rule of an Archive node (no effect on a file).
+    pub fn with_rule(mut self, name: impl Into<String>) -> Self {
+        if let NodeKind::Archive { rule, .. } = &mut self.kind {
+            *rule = Some(name.into());
+        }
+        self
+    }
+
+    /// Records the `entryBase` of a legacy `per_directory` Archive node (no
+    /// effect on a file).
+    pub fn with_entry_base(mut self, base: impl Into<String>) -> Self {
+        if let NodeKind::Archive { entry_base, .. } = &mut self.kind {
+            *entry_base = Some(base.into());
+        }
+        self
     }
 
     fn type_name(&self) -> &'static str {
@@ -246,6 +274,17 @@ fn write_node_fields<W: Write>(json: &mut JsonWriter<W>, node: &ManifestNode) ->
     if node.direct_upload {
         json.boolean("directUpload", true)?;
     }
+    if let NodeKind::Archive {
+        rule, entry_base, ..
+    } = &node.kind
+    {
+        if let Some(rule) = rule {
+            json.string("rule", rule)?;
+        }
+        if let Some(entry_base) = entry_base {
+            json.string("entryBase", entry_base)?;
+        }
+    }
     Ok(())
 }
 
@@ -258,7 +297,7 @@ fn write_tree_node<W: Write>(
     json.string("type", node.type_name())?;
     json.string("name", name)?;
     write_node_fields(json, node)?;
-    if let NodeKind::Archive { members } = &node.kind {
+    if let NodeKind::Archive { members, .. } = &node.kind {
         json.begin_array(Some("members"))?;
         for member in members {
             json.begin_object(None)?;

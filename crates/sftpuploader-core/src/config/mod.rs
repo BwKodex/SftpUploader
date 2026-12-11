@@ -542,7 +542,7 @@ settings_enum!(
 
 /// A configuration document that cannot be read as a [`Config`].
 #[derive(Debug)]
-pub struct ConfigError(String);
+pub struct ConfigError(pub(crate) String);
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

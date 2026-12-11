@@ -11,8 +11,8 @@ use std::sync::Arc;
 use sftpuploader_core::config::{ConfigInputs, FlagSetting};
 use sftpuploader_engine::EngineDeps;
 use sftpuploader_engine::clock::SystemClock;
-use sftpuploader_engine::fakes::FakeRemote;
 use sftpuploader_engine::secrets::EnvSecrets;
+use sftpuploader_engine::sftp::SftpRemote;
 use sftpuploader_engine::source::DefaultSourceFactory;
 
 /// Configuration or environment error (docs/spec/parity-and-cli.md).
@@ -112,10 +112,8 @@ fn main() -> ExitCode {
 }
 
 fn deps() -> EngineDeps {
-    // No SFTP adapter yet (ticket #27): Runs go to an in-memory stand-in.
-    eprintln!("warning: no SFTP adapter yet; uploading to an in-memory stand-in remote");
     EngineDeps {
-        remote: Arc::new(FakeRemote::new()),
+        remote: Arc::new(SftpRemote::new()),
         sources: Arc::new(DefaultSourceFactory),
         clock: Arc::new(SystemClock),
         secrets: Arc::new(EnvSecrets),

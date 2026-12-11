@@ -67,6 +67,29 @@ jobs:
       - name: Default test tier
         run: cargo nextest run --locked
 
+  container:
+    name: Container tier (linux-x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The digest-pinned OpenSSH image named in the test fixture
+      # (crates/sftpuploader-engine/tests/support/sftp_server.rs), pulled
+      # separately so a registry problem shows as such. GitHub sets CI, so a
+      # missing Docker fails the tests instead of skipping them.
+      - name: Pull the SFTP test server image
+        run: |
+          docker pull "$(sed -n 's/^pub const IMAGE: &str = "\(.*\)";$/\1/p' crates/sftpuploader-engine/tests/support/sftp_server.rs)"
+      - name: Container tests
+        run: cargo nextest run --locked --features container-tests -E 'binary(~container)'
+
   deny:
     name: Dependency audit
     runs-on: ubuntu-24.04

@@ -1,8 +1,8 @@
 //! `--init-data-dir`: a Data Directory a group of accounts shares.
 
-use sftpuploader_engine::data_dir::init_data_dir;
 #[cfg(unix)]
 use sftpuploader_engine::data_dir::InitError;
+use sftpuploader_engine::data_dir::init_data_dir;
 #[cfg(unix)]
 use sftpuploader_engine::state::StateStore;
 

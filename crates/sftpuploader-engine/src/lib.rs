@@ -5,6 +5,7 @@
 //! [`source::Source`] (built by a [`source::SourceFactory`]), [`clock::Clock`]
 //! and [`secrets::SecretProvider`]. [`fakes`] has an in-memory adapter for each.
 
+mod archives;
 pub mod clock;
 pub mod data_dir;
 pub mod fakes;
@@ -14,6 +15,7 @@ mod orchestrator;
 pub mod remote;
 mod run;
 pub mod secrets;
+pub mod sftp;
 pub mod source;
 pub mod state;
 

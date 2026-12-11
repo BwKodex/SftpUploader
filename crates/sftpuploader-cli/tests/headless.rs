@@ -22,7 +22,8 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     std::fs::write(
         &config,
         format!(
-            "[sftp]\nhost = \"sftp.example.invalid\"\nremote_root = \"/upload\"\n\n\
+            "[sftp]\nhost = \"sftp.example.invalid\"\nusername = \"uploader\"\n\
+             remote_root = \"/upload\"\n\n\
              [[source]]\nname = \"alpha\"\ndirectory = {}\n",
             toml_string(&data)
         ),
@@ -35,8 +36,10 @@ fn toml_string(path: &Path) -> String {
     toml::Value::String(path.to_string_lossy().into_owned()).to_string()
 }
 
+/// The binary talks real SFTP; a server it cannot reach is exit 3. The
+/// successful binary Run is in the container tier (`headless_container.rs`).
 #[test]
-fn a_headless_run_prints_only_the_summary_line_and_exits_0() {
+fn a_headless_run_that_cannot_connect_prints_the_summary_line_and_exits_3() {
     let (dir, config) = fixture();
     // A Run needs a Data Directory (its run lock and Upload State).
     let data_dir = dir.path().join("state");
@@ -46,17 +49,19 @@ fn a_headless_run_prints_only_the_summary_line_and_exits_0() {
         .arg(&config)
         .arg("--data-dir")
         .arg(&data_dir)
+        .env("SFTPUPLOADER_SFTP_PASSWORD", "unused")
         .output()
         .expect("binary runs");
 
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         stdout,
-        "succeeded=2 skipped=0 failed=0 exit=0 report=-\n",
+        "succeeded=0 skipped=0 failed=0 exit=3 report=-\n",
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sftp.example.invalid"));
 }
 
 #[test]

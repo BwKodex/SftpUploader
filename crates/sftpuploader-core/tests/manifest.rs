@@ -159,3 +159,31 @@ fn supersedes_and_flags_are_written_only_when_set() {
         "tree nodes carry the same flags"
     );
 }
+
+#[test]
+fn a_legacy_archive_carries_its_rule_and_entry_base_in_tree_and_members() {
+    let node = ManifestNode::archive(
+        "slide/tiles-slide.zip",
+        22,
+        HASH_B,
+        vec![ArchiveMember {
+            path: "slide/a.jpg".into(),
+            size: 11,
+            sha256: HASH_A.into(),
+            modified: None,
+        }],
+    )
+    .with_rule("tiles")
+    .with_entry_base("slide");
+    let manifest = write(&header(true), &[], &[node]);
+    validate(&manifest);
+    assert_eq!(
+        manifest["members"][0],
+        json!({ "path": "slide/tiles-slide.zip", "type": "archive", "size": 22,
+                "sha256": HASH_B, "rule": "tiles", "entryBase": "slide" })
+    );
+    let archive = &manifest["root"]["children"][0]["children"][0];
+    assert_eq!(archive["rule"], "tiles");
+    assert_eq!(archive["entryBase"], "slide");
+    assert_eq!(archive["members"][0]["path"], "slide/a.jpg");
+}
