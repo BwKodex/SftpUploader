@@ -85,6 +85,9 @@ insta = "1"
 portable-pty = "0.9"
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
+# Scale tier: a counting global allocator (peak and current heap), so the
+# tests themselves need no unsafe code.
+peak_alloc = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

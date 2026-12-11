@@ -34,6 +34,9 @@ pub const DATABASE_FILE: &str = "state.db";
 pub const BATCH_ROWS: usize = 200;
 /// ...or once its first row has waited this long.
 pub const BATCH_WAIT: Duration = Duration::from_millis(250);
+/// Writes queued for the writer thread at most. When SQLite falls behind (a
+/// very fast Destination), queuing waits instead of growing the heap.
+const QUEUE_OPS: usize = 4_096;
 /// Run History older than this is pruned at the start of a Run (the .NET
 /// value, `state.run_files_retention_days`).
 pub const DEFAULT_HISTORY_RETENTION: Duration = Duration::from_secs(180 * 24 * 60 * 60);
@@ -283,7 +286,7 @@ pub struct StateStore {
 struct Inner {
     path: PathBuf,
     history_retention: Duration,
-    tx: Mutex<Option<mpsc::Sender<Op>>>,
+    tx: Mutex<Option<mpsc::SyncSender<Op>>>,
     counters: Arc<Counters>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -326,7 +329,7 @@ impl StateStore {
         db.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut db)?;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(QUEUE_OPS);
         let counters = Arc::new(Counters::default());
         let writer = {
             let counters = counters.clone();
