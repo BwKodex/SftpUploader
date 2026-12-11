@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use sftpuploader_core::config::SftpConfig;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
 use crate::secrets::SecretProvider;
@@ -50,6 +50,28 @@ pub trait RemoteSession: Send {
 
     /// `Ok(None)` when the object does not exist.
     async fn stat(&mut self, path: &str) -> Result<Option<RemoteFileInfo>, RemoteError>;
+
+    /// Streams the object's content into `sink` (read-back Verification).
+    /// `Denied` on a write-only account.
+    async fn read(
+        &mut self,
+        path: &str,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError>;
+
+    /// Runs a shell command on the server over SSH and collects its output
+    /// (hash Verification through `upload.verify_command`). `Unsupported`
+    /// or `Denied` when the server runs no commands for this account.
+    async fn run_command(&mut self, command: &str) -> Result<CommandOutput, RemoteError>;
+}
+
+/// What a command run by [`RemoteSession::run_command`] produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// `None` when the server reported none (for example a killed command).
+    pub exit_status: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 /// What [`RemoteSession::stat`] knows about an object.

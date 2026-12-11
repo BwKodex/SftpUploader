@@ -8,13 +8,18 @@
 mod sftp_server;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sftp_server::{PASSWORD, SftpServer};
 use sftpuploader_core::config::{AuthMethod, Config, SftpConfig};
+use sftpuploader_core::run::{ExitCode, FileOutcome};
+use sftpuploader_engine::clock::SystemClock;
 use sftpuploader_engine::fakes::FakeSecrets;
 use sftpuploader_engine::remote::{AckedBytes, Remote, RemoteErrorKind, RemoteSession};
 use sftpuploader_engine::secrets::names::{SFTP_KEY_PASSPHRASE, SFTP_PASSWORD};
 use sftpuploader_engine::sftp::SftpRemote;
+use sftpuploader_engine::source::DefaultSourceFactory;
+use sftpuploader_engine::{Engine, EngineDeps, RunEvent, RunRequest, RunResult};
 
 const KEY_PASSPHRASE: &str = "fixture-passphrase";
 
@@ -266,4 +271,199 @@ async fn a_rename_without_overwrite_refuses_an_existing_target() {
 
     assert!(refused.is_err());
     assert_eq!(server.read("/upload/f.txt"), b"kept");
+}
+
+// ------------------------------------------------- verification, write-only
+
+const LEVELS: [&str; 4] = ["off", "size", "hash", "read_back"];
+
+/// A Source directory `data` with a small file and a 3 MiB one.
+fn source_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("sub")).unwrap();
+    std::fs::write(data.join("hello.txt"), b"hello world").unwrap();
+    let big: Vec<u8> = (0..3 * 1024 * 1024u32)
+        .map(|i| (i * 7 % 251) as u8)
+        .collect();
+    std::fs::write(data.join("sub/big.bin"), big).unwrap();
+    dir
+}
+
+fn run_config(server: &SftpServer, root: &str, dir: &Path, access: &str, level: &str) -> Config {
+    let toml = format!(
+        "{}remote_access = \"{access}\"\n\n[upload]\nverify_after_upload = \"{level}\"\n\n\
+         [[source]]\nname = \"alpha\"\ndirectory = {:?}\n",
+        server.sftp_toml(root),
+        dir.join("data").to_string_lossy(),
+    );
+    Config::from_toml_str(&toml).unwrap()
+}
+
+async fn run(config: Config) -> (RunResult, Vec<RunEvent>) {
+    let engine = Engine::new(EngineDeps {
+        remote: Arc::new(SftpRemote::new()),
+        sources: Arc::new(DefaultSourceFactory),
+        clock: Arc::new(SystemClock),
+        secrets: Arc::new(FakeSecrets::new().with(SFTP_PASSWORD, PASSWORD)),
+    });
+    let mut handle = engine.start(RunRequest::upload(config));
+    let mut receiver = handle.events();
+    let result = handle.join().await;
+    let mut events = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        events.push(event);
+    }
+    (result, events)
+}
+
+fn verified(events: &[RunEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                RunEvent::FileOutcome {
+                    outcome: FileOutcome::Verifying,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+fn warnings(events: &[RunEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Warning { message, .. } => Some(message.clone()),
+            RunEvent::FileOutcome {
+                reason: Some(reason),
+                path,
+                ..
+            } => Some(format!("{path}: {reason}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Turns the account write-only: a `0300` root directory, new directories
+/// `0300` and files `0200`, and the SFTP server refuses every request that
+/// reads or lists (and REMOVE).
+fn make_write_only(server: &SftpServer) {
+    server.exec(&[
+        "install",
+        "-d",
+        "-o",
+        sftp_server::USER,
+        "-m",
+        "0300",
+        "/upload/wo",
+    ]);
+    server.set_sftp_flags("-u 0477 -P read,readdir,opendir,stat,lstat,fstat,remove");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_verification_level_passes_on_a_readable_server() {
+    let Some(server) = SftpServer::start() else {
+        return;
+    };
+    let dir = source_dir();
+    for level in LEVELS {
+        let root = format!("/upload/{level}");
+        let (result, events) =
+            run(run_config(&server, &root, dir.path(), "read_write", level)).await;
+
+        assert_eq!(
+            result.exit_code,
+            ExitCode::Ok,
+            "{level}: {:?}",
+            warnings(&events)
+        );
+        let expected = if level == "off" { 0 } else { 2 };
+        assert_eq!(verified(&events), expected, "{level}");
+        assert_eq!(
+            server.files_under(&root),
+            [
+                format!("{root}/alpha/hello.txt"),
+                format!("{root}/alpha/manifest.json"),
+                format!("{root}/alpha/sub/big.bin"),
+            ],
+            "{level}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_only_account_completes_uploads_at_every_verification_level() {
+    let Some(server) = SftpServer::start() else {
+        return;
+    };
+    make_write_only(&server);
+    let dir = source_dir();
+    for access in ["write_only", "auto"] {
+        for level in LEVELS {
+            let root = format!("/upload/wo/{access}-{level}");
+            let (result, events) = run(run_config(&server, &root, dir.path(), access, level)).await;
+
+            let warnings = warnings(&events);
+            assert_eq!(
+                result.exit_code,
+                ExitCode::Ok,
+                "{access} {level}: {warnings:?}"
+            );
+            assert_eq!(result.totals.succeeded, 2, "{access} {level}");
+            if level != "off" {
+                assert!(
+                    warnings.iter().any(|w| w.contains("write-only")),
+                    "{access} {level}: {warnings:?}"
+                );
+            }
+            assert_eq!(
+                server.files_under(&root),
+                [
+                    format!("{root}/alpha/hello.txt"),
+                    format!("{root}/alpha/manifest.json"),
+                    format!("{root}/alpha/sub/big.bin"),
+                ],
+                "{access} {level}: no .part left behind"
+            );
+            assert_eq!(
+                server.sha256(&format!("{root}/alpha/hello.txt")),
+                "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+            );
+        }
+    }
+    // The account really is write-only.
+    let mut session = password_session(&server).await;
+    let refused = session
+        .stat("/upload/wo/write_only-off/alpha/hello.txt")
+        .await;
+    assert_eq!(refused.unwrap_err().kind, RemoteErrorKind::Denied);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_write_access_fails_files_a_write_only_server_cannot_verify() {
+    let Some(server) = SftpServer::start() else {
+        return;
+    };
+    make_write_only(&server);
+    let dir = source_dir();
+
+    let (result, events) = run(run_config(
+        &server,
+        "/upload/wo/rw",
+        dir.path(),
+        "read_write",
+        "size",
+    ))
+    .await;
+
+    assert_eq!(result.exit_code, ExitCode::SomeFailed);
+    assert_eq!(result.totals.failed, 2);
+    let warnings = warnings(&events);
+    assert!(
+        warnings.iter().any(|w| w.contains("cannot verify")),
+        "{warnings:?}"
+    );
 }

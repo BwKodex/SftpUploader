@@ -13,10 +13,12 @@ use async_trait::async_trait;
 use sftpuploader_core::config::{SftpConfig, SourceConfig};
 use time::OffsetDateTime;
 use time::macros::datetime;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::clock::Clock;
-use crate::remote::{AckedBytes, Remote, RemoteError, RemoteFileInfo, RemoteSession};
+use crate::remote::{
+    AckedBytes, CommandOutput, Remote, RemoteError, RemoteFileInfo, RemoteSession,
+};
 use crate::secrets::{Secret, SecretProvider};
 use crate::source::{Source, SourceError, SourceFactory, SourceFile};
 
@@ -39,6 +41,10 @@ struct RemoteState {
     objects: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
     fail_uploads: HashMap<String, String>,
+    corrupt_uploads: HashMap<String, Vec<u8>>,
+    write_only: bool,
+    read_attempts: usize,
+    verified: Vec<String>,
     refuse: Option<String>,
     chunk: usize,
     delay: Duration,
@@ -71,6 +77,10 @@ impl FakeRemote {
                 objects: BTreeMap::new(),
                 dirs,
                 fail_uploads: HashMap::new(),
+                corrupt_uploads: HashMap::new(),
+                write_only: false,
+                read_attempts: 0,
+                verified: Vec::new(),
                 refuse: None,
                 chunk: 32 * 1024,
                 delay: Duration::ZERO,
@@ -86,6 +96,32 @@ impl FakeRemote {
         lock(&self.state)
             .fail_uploads
             .insert(path.to_string(), reason.to_string());
+    }
+
+    /// Uploads whose final object would be `path` (directly or through
+    /// `path.part`) store `bytes` instead of what was sent, while
+    /// acknowledging every byte sent: a server that damages data.
+    pub fn corrupt_uploads_to(&self, path: &str, bytes: &[u8]) {
+        lock(&self.state)
+            .corrupt_uploads
+            .insert(path.to_string(), bytes.to_vec());
+    }
+
+    /// A write-only account: STAT, READ and commands are refused with
+    /// `Denied` (uploads, directories and renames still work).
+    pub fn write_only(&self) {
+        lock(&self.state).write_only = true;
+    }
+
+    /// How many STAT, READ and command requests were made, refused or not.
+    pub fn read_attempts(&self) -> usize {
+        lock(&self.state).read_attempts
+    }
+
+    /// The paths a STAT, READ or `sha256sum` command looked at successfully,
+    /// in order.
+    pub fn verified_paths(&self) -> Vec<String> {
+        lock(&self.state).verified.clone()
     }
 
     /// Every `connect` fails with `reason`.
@@ -213,7 +249,10 @@ impl RemoteSession for FakeSession {
             bytes.extend_from_slice(&buffer[..read]);
             acked.set(bytes.len() as u64);
         }
-        lock(&self.state).objects.insert(path.to_string(), bytes);
+        let mut state = lock(&self.state);
+        let target = path.strip_suffix(".part").unwrap_or(path);
+        let bytes = state.corrupt_uploads.get(target).cloned().unwrap_or(bytes);
+        state.objects.insert(path.to_string(), bytes);
         Ok(())
     }
 
@@ -239,10 +278,76 @@ impl RemoteSession for FakeSession {
     }
 
     async fn stat(&mut self, path: &str) -> Result<Option<RemoteFileInfo>, RemoteError> {
-        Ok(lock(&self.state).objects.get(path).map(|b| RemoteFileInfo {
-            size: b.len() as u64,
-        }))
+        let size = read_object(&self.state, path)?.map(|b| b.len() as u64);
+        Ok(size.map(|size| RemoteFileInfo { size }))
     }
+
+    async fn read(
+        &mut self,
+        path: &str,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError> {
+        let bytes = read_object(&self.state, path)?
+            .ok_or_else(|| RemoteError::not_found(format!("no such file: {path}")))?;
+        sink.write_all(&bytes)
+            .await
+            .map_err(|e| RemoteError::failed(format!("writing the content: {e}")))
+    }
+
+    /// Knows one command: `sha256sum -- <path>`, the path as one shell word.
+    async fn run_command(&mut self, command: &str) -> Result<CommandOutput, RemoteError> {
+        let Some(word) = command.strip_prefix("sha256sum -- ") else {
+            lock(&self.state).read_attempts += 1;
+            return Ok(CommandOutput {
+                exit_status: Some(127),
+                stderr: b"command not found".to_vec(),
+                ..CommandOutput::default()
+            });
+        };
+        let path = shell_unquote(word);
+        let Some(bytes) = read_object(&self.state, &path)? else {
+            return Ok(CommandOutput {
+                exit_status: Some(1),
+                stderr: format!("sha256sum: {path}: No such file or directory").into_bytes(),
+                ..CommandOutput::default()
+            });
+        };
+        let hex = sftpuploader_core::hash::sha256_hex(&bytes);
+        Ok(CommandOutput {
+            exit_status: Some(0),
+            stdout: format!("{hex}  {path}\n").into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// One read request: counted, refused on a write-only account, and noted in
+/// the verified paths when the object exists.
+fn read_object(state: &Mutex<RemoteState>, path: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+    let mut state = lock(state);
+    state.read_attempts += 1;
+    if state.write_only {
+        return Err(RemoteError::denied(
+            "permission denied (write-only account)",
+        ));
+    }
+    let bytes = state.objects.get(path).cloned();
+    if bytes.is_some() {
+        state.verified.push(path.to_string());
+    }
+    Ok(bytes)
+}
+
+/// Undoes POSIX shell single quoting (`'a'\''b'`) of one word; other words
+/// are returned as they are.
+fn shell_unquote(word: &str) -> String {
+    if !word.starts_with('\'') {
+        return word.to_string();
+    }
+    word.split("'\\''")
+        .map(|part| part.trim_matches('\''))
+        .collect::<Vec<_>>()
+        .join("'")
 }
 
 // ---------------------------------------------------------------- Source

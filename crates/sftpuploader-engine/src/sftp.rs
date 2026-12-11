@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use russh::ChannelMsg;
 use russh::client;
 use russh::keys::ssh_key::public::KeyData;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
@@ -28,11 +29,11 @@ use russh_sftp::client::rawsession::Limits;
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use sftpuploader_core::config::{AuthMethod, SftpConfig};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::remote::{
-    AckedBytes, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
+    AckedBytes, CommandOutput, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
 };
 use crate::secrets::{Secret, SecretProvider, names};
 pub use crate::sftp_keys::decode_private_key;
@@ -190,19 +191,24 @@ async fn open_session(
     let has = |name: &str, ver: &str| version.extensions.get(name).is_some_and(|v| v == ver);
     let posix_rename = has(extensions::POSIX_RENAME, "1");
     let mut chunk = WRITE_CHUNK;
+    let mut read_chunk = WRITE_CHUNK as u32;
     if has(extensions::LIMITS, "1") {
         let limits = Limits::from(sftp.limits().await.map_err(map_err)?);
         if let Some(write_len) = limits.write_len {
             chunk = chunk.min(usize::try_from(write_len).unwrap_or(usize::MAX));
         }
+        if let Some(read_len) = limits.read_len {
+            read_chunk = read_chunk.min(u32::try_from(read_len).unwrap_or(u32::MAX));
+        }
         sftp.set_limits(limits);
     }
 
     Ok(SftpSession {
-        _ssh: ssh,
+        ssh,
         sftp,
         posix_rename,
         chunk,
+        read_chunk,
     })
 }
 
@@ -356,11 +362,15 @@ impl client::Handler for HostKeyCheck {
 }
 
 struct SftpSession {
-    /// Keeps the SSH connection open for as long as the session lives.
-    _ssh: client::Handle<HostKeyCheck>,
+    /// The SSH connection: open for as long as the session lives, and used
+    /// for commands (hash Verification).
+    ssh: client::Handle<HostKeyCheck>,
     sftp: RawSftpSession,
     posix_rename: bool,
+    /// Bytes per WRITE request.
     chunk: usize,
+    /// Bytes per READ request.
+    read_chunk: u32,
 }
 
 #[async_trait]
@@ -444,9 +454,84 @@ impl RemoteSession for SftpSession {
             Err(e) => Err(map_err(e)),
         }
     }
+
+    async fn read(
+        &mut self,
+        path: &str,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError> {
+        let handle = self
+            .sftp
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(map_err)?
+            .handle;
+        let read = self.read_all(&handle, sink).await;
+        let closed = self.sftp.close(handle).await.map_err(map_err);
+        read?;
+        closed.map(|_| ())
+    }
+
+    async fn run_command(&mut self, command: &str) -> Result<CommandOutput, RemoteError> {
+        let mut channel = self
+            .ssh
+            .channel_open_session()
+            .await
+            .map_err(|e| RemoteError::failed(format!("cannot open an SSH channel: {e}")))?;
+        channel.exec(true, command).await.map_err(|e| {
+            RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                format!("the server runs no commands: {e}"),
+            )
+        })?;
+        // No input: a server that forces an SFTP-only shell then ends the
+        // command instead of waiting for SFTP packets.
+        let _ = channel.eof().await;
+        let mut output = CommandOutput::default();
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => output.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } => output.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => output.exit_status = Some(exit_status),
+                ChannelMsg::Failure => {
+                    return Err(RemoteError::new(
+                        RemoteErrorKind::Unsupported,
+                        "the server refuses to run commands",
+                    ));
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(output)
+    }
 }
 
 impl SftpSession {
+    /// Reads the open handle to its end into `sink`, one request at a time.
+    async fn read_all(
+        &self,
+        handle: &russh_sftp::protocol::SftpHandle,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError> {
+        let mut offset = 0u64;
+        loop {
+            let data = match self.sftp.read(handle, offset, self.read_chunk).await {
+                Ok(data) => data.data,
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
+                Err(e) => return Err(map_err(e)),
+            };
+            if data.is_empty() {
+                break;
+            }
+            sink.write_all(&data)
+                .await
+                .map_err(|e| RemoteError::failed(format!("cannot take the content read: {e}")))?;
+            offset += data.len() as u64;
+        }
+        Ok(())
+    }
+
     /// The fallback when the server has no `posix-rename@openssh.com`: a
     /// plain SFTP RENAME, which fails if `to` exists; then REMOVE `to` and
     /// RENAME again. Not atomic: between the two steps `to` is briefly

@@ -1,8 +1,9 @@
 //! The Run itself: connect, scan, upload as-is, write the Manifest.
 //!
 //! Deliberately simple for now: one session, files one at a time, no
-//! Archives, no verification. Later tickets add those behind the same
-//! `RunHandle` contract.
+//! Archives. Later tickets add those behind the same `RunHandle` contract.
+//! Uploaded files are verified before the rename when
+//! `upload.verify_after_upload` asks for it (see [`crate::verify`]).
 //!
 //! With an Upload State ([`StateStore`]) a Run records itself in the Run
 //! History, prunes old history, skips files already delivered unchanged and
@@ -10,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use sftpuploader_core::config::{Config, SourceConfig, UploadStrategy, join_remote};
 use sftpuploader_core::manifest::{
@@ -31,6 +33,7 @@ use crate::source::{Source, SourceFile};
 use crate::state::{
     FileKey, FileState, RunFileRecord, RunRecord, RunStatus, StateError, StateStore, StoredKind,
 };
+use crate::verify::{AccessPolicy, Unverifiable, Verdict, Verifier};
 
 pub(crate) struct RunContext {
     pub run_id: RunId,
@@ -58,6 +61,8 @@ struct Run {
     totals: Totals,
     tool_file_failed: bool,
     state: Option<StateStore>,
+    /// Write-only Access: whether this Run still reads the server.
+    access: AccessPolicy,
 }
 
 /// What the plan decided for one listed file.
@@ -69,6 +74,7 @@ enum Plan {
 
 pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) -> RunResult {
     let meter = Meter::start(ctx.progress);
+    let access = AccessPolicy::new(request.config.sftp.remote_access);
     let mut run = Run {
         deps,
         config: request.config,
@@ -81,6 +87,7 @@ pub(crate) async fn run(deps: EngineDeps, request: RunRequest, ctx: RunContext) 
         totals: Totals::default(),
         tool_file_failed: false,
         state: ctx.state,
+        access,
     };
     run.emit(RunEvent::Started {
         run_id: run.run_id,
@@ -337,9 +344,23 @@ impl Run {
                 }
                 outcome = upload => outcome,
             };
+            // The Upload Time excludes Verification and the rename.
+            let upload_time = started.elapsed();
+            let outcome = match outcome {
+                Ok(uploaded) => {
+                    let cancel = self.cancel.clone();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            self.meter.end(transfer, 0);
+                            return Err(Stop::Exit(ExitCode::Cancelled));
+                        }
+                        outcome = self.publish(session, name, file, uploaded) => outcome,
+                    }
+                }
+                Err(reason) => Err(reason),
+            };
             match outcome {
                 Ok(node) => {
-                    let upload_time = started.elapsed();
                     self.meter.end(transfer, node.size);
                     self.totals.succeeded += 1;
                     self.emit(RunEvent::FileOutcome {
@@ -526,6 +547,70 @@ impl Run {
         size == stored.size && sha256.eq_ignore_ascii_case(&stored.sha256)
     }
 
+    /// Verifies a written file (`upload.verify_after_upload`), then renames
+    /// it to its final name. Returns its Manifest node, or why it failed.
+    async fn publish(
+        &mut self,
+        session: &mut dyn RemoteSession,
+        name: &str,
+        file: &SourceFile,
+        uploaded: Uploaded,
+    ) -> Result<ManifestNode, String> {
+        let Uploaded {
+            node,
+            written,
+            target,
+        } = uploaded;
+        let level = self.config.upload.verify_after_upload;
+        let (verify, warning) = self.access.should_verify(level);
+        if let Some(warning) = warning {
+            self.warn(None, warning);
+        }
+        if verify {
+            self.emit(RunEvent::FileOutcome {
+                source: name.to_owned(),
+                path: file.relative_path.clone(),
+                outcome: FileOutcome::Verifying,
+                reason: None,
+                bytes_sent: None,
+                upload_time: None,
+            });
+            let verifier = Verifier {
+                level,
+                command: &self.config.upload.verify_command,
+                timeout: Duration::from_secs(self.config.upload.verify_timeout_seconds),
+            };
+            match verifier
+                .verify(session, &written, node.size, &node.sha256)
+                .await
+            {
+                Verdict::Verified => {}
+                Verdict::Mismatch(how) => {
+                    if written != target {
+                        // Best effort: a write-only account cannot delete.
+                        let _ = session.delete(&written).await;
+                    }
+                    return Err(format!("verification failed: {how}"));
+                }
+                Verdict::CannotVerify(error) => match self.access.unverifiable(&error) {
+                    Unverifiable::Accept(warning) => {
+                        if let Some(warning) = warning {
+                            self.warn(None, warning);
+                        }
+                    }
+                    Unverifiable::Fail(reason) => return Err(reason),
+                },
+            }
+        }
+        if written != target {
+            session
+                .rename(&written, &target, true)
+                .await
+                .map_err(|e| format!("upload failed: {e}"))?;
+        }
+        Ok(node)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn upload_manifest(
         &mut self,
@@ -615,8 +700,18 @@ async fn put(
     }
 }
 
-/// Uploads one Source file as-is, hashing it in the same pass. Returns its
-/// Manifest node, or the reason it failed.
+/// A Source file written to the server but not yet published under its
+/// final name (with `part_then_rename`).
+struct Uploaded {
+    node: ManifestNode,
+    /// Where the bytes are: `<target>.part`, or the target itself.
+    written: String,
+    target: String,
+}
+
+/// Uploads one Source file as-is (to its `.part` name with
+/// `part_then_rename`), hashing it in the same pass. Returns what was
+/// written, or the reason it failed.
 async fn upload_file(
     session: &mut dyn RemoteSession,
     source: &dyn Source,
@@ -625,7 +720,7 @@ async fn upload_file(
     strategy: UploadStrategy,
     known_dirs: &mut HashSet<String>,
     acked: &AckedBytes,
-) -> Result<ManifestNode, String> {
+) -> Result<Uploaded, String> {
     let target = join_remote(remote_dir, &file.relative_path);
     let parent = match target.rfind('/') {
         Some(0) | None => "/".to_owned(),
@@ -639,13 +734,22 @@ async fn upload_file(
         .await
         .map_err(|e| format!("cannot read: {e}"))?;
     let mut hashing = HashingReader::new(reader);
-    put(session, &target, &mut hashing, strategy, acked)
+    let written = match strategy {
+        UploadStrategy::Direct => target.clone(),
+        UploadStrategy::PartThenRename => format!("{target}.part"),
+    };
+    session
+        .upload(&written, &mut hashing, acked)
         .await
         .map_err(|e| format!("upload failed: {e}"))?;
     let (size, sha256) = hashing.finish();
     let mut node = ManifestNode::file(file.relative_path.clone(), size, sha256);
     node.direct_upload = strategy == UploadStrategy::Direct;
-    Ok(node)
+    Ok(Uploaded {
+        node,
+        written,
+        target,
+    })
 }
 
 /// The Manifest node of a file skipped as already delivered.

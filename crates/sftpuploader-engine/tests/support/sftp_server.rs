@@ -140,8 +140,8 @@ impl SftpServer {
     }
 
     /// Restarts the SFTP subsystem as `internal-sftp <flags>` (see
-    /// `sftp-server(8)`: `-P` denies requests, `-u` sets the umask). Takes
-    /// effect for new connections.
+    /// `sftp-server(8)`: `-P` denies requests and stops advertising denied
+    /// extensions, `-u` sets the umask). Takes effect for new connections.
     pub fn set_sftp_flags(&self, flags: &str) {
         self.exec(&[
             "sh",
