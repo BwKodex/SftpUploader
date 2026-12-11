@@ -189,3 +189,81 @@ async fn a_mismatched_md5_pin_is_refused_naming_the_md5_the_server_presents() {
     assert_eq!(error.kind, RemoteErrorKind::Denied);
     assert!(error.message.contains(&server.md5_fingerprint()), "{error}");
 }
+
+// ------------------------------------------------------------ rename, mkdir
+
+async fn password_session(server: &SftpServer) -> Box<dyn RemoteSession> {
+    let secrets = FakeSecrets::new().with(SFTP_PASSWORD, PASSWORD);
+    connect(&destination(server), &secrets)
+        .await
+        .expect("connects")
+}
+
+async fn put(session: &mut Box<dyn RemoteSession>, path: &str, bytes: &[u8]) {
+    session
+        .upload(path, &mut &bytes[..], &AckedBytes::new())
+        .await
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_directories_are_created_and_existing_ones_accepted() {
+    let Some(server) = SftpServer::start() else {
+        return;
+    };
+    let mut session = password_session(&server).await;
+
+    session.ensure_dir("/upload/a/b/c").await.unwrap();
+    session.ensure_dir("/upload/a/b/c").await.unwrap();
+    session.ensure_dir("/upload/a/d").await.unwrap();
+    put(&mut session, "/upload/a/b/c/file.txt", b"x").await;
+    put(&mut session, "/upload/a/d/file.txt", b"y").await;
+
+    assert_eq!(
+        server.files_under("/upload"),
+        ["/upload/a/b/c/file.txt", "/upload/a/d/file.txt"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_posix_rename_a_rename_still_replaces_the_target() {
+    let Some(server) = SftpServer::start() else {
+        return;
+    };
+    // `-P` also stops the server advertising the extension.
+    server.set_sftp_flags("-P posix-rename");
+    let mut session = password_session(&server).await;
+    session.ensure_dir("/upload/r").await.unwrap();
+
+    // Onto a new name, then over an existing object.
+    put(&mut session, "/upload/r/f.txt.part", b"first").await;
+    session
+        .rename("/upload/r/f.txt.part", "/upload/r/f.txt", true)
+        .await
+        .unwrap();
+    put(&mut session, "/upload/r/f.txt.part", b"second").await;
+    session
+        .rename("/upload/r/f.txt.part", "/upload/r/f.txt", true)
+        .await
+        .unwrap();
+
+    assert_eq!(server.files_under("/upload/r"), ["/upload/r/f.txt"]);
+    assert_eq!(server.read("/upload/r/f.txt"), b"second");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_without_overwrite_refuses_an_existing_target() {
+    let Some(server) = SftpServer::start() else {
+        return;
+    };
+    let mut session = password_session(&server).await;
+    put(&mut session, "/upload/f.txt", b"kept").await;
+    put(&mut session, "/upload/g.txt", b"other").await;
+
+    let refused = session
+        .rename("/upload/g.txt", "/upload/f.txt", false)
+        .await;
+
+    assert!(refused.is_err());
+    assert_eq!(server.read("/upload/f.txt"), b"kept");
+}

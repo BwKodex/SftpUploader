@@ -420,17 +420,15 @@ impl RemoteSession for SftpSession {
                 .map(|_| ())
                 .map_err(map_err);
         }
-        if !self.posix_rename {
-            return Err(RemoteError::new(
-                RemoteErrorKind::Unsupported,
-                "the server does not support posix-rename@openssh.com",
-            ));
+        if self.posix_rename {
+            match self.sftp.posix_rename(from, to).await {
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+                    self.posix_rename = false;
+                }
+                other => return other.map(|_| ()).map_err(map_err),
+            }
         }
-        self.sftp
-            .posix_rename(from, to)
-            .await
-            .map(|_| ())
-            .map_err(map_err)
+        self.replace_without_posix_rename(from, to).await
     }
 
     async fn delete(&mut self, path: &str) -> Result<(), RemoteError> {
@@ -449,6 +447,40 @@ impl RemoteSession for SftpSession {
 }
 
 impl SftpSession {
+    /// The fallback when the server has no `posix-rename@openssh.com`: a
+    /// plain SFTP RENAME, which fails if `to` exists; then REMOVE `to` and
+    /// RENAME again. Not atomic: between the two steps `to` is briefly
+    /// missing (never partial).
+    async fn replace_without_posix_rename(
+        &mut self,
+        from: &str,
+        to: &str,
+    ) -> Result<(), RemoteError> {
+        let Err(first) = self.sftp.rename(from, to).await else {
+            return Ok(());
+        };
+        match self.sftp.remove(to).await {
+            Ok(_) => self
+                .sftp
+                .rename(from, to)
+                .await
+                .map(|_| ())
+                .map_err(map_err),
+            // Nothing to replace: the first refusal had another reason.
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                Err(map_err(first))
+            }
+            Err(remove) => {
+                let mut error = map_err(remove);
+                error.message = format!(
+                    "the server has no posix-rename and {to} cannot be removed to replace it: {}",
+                    error.message
+                );
+                Err(error)
+            }
+        }
+    }
+
     /// Streams `content` to the open handle with a bounded window of
     /// unacknowledged writes, reporting acknowledged bytes in order.
     async fn write_all(
