@@ -364,11 +364,18 @@ path: string; members: number; bytes: number } |
 { kind: "kexNegotiated"; algorithm: string; postQuantum: boolean } | { kind: "warning"; source: string | null; message: string } | { kind: "finished"; result: RunResult_Serialize };
 
 /**
- *  Dry Run, Scan and Retry are modes of a Run. Only `Upload` is implemented
- *  so far; the others end with [`ExitCode::ConfigError`] and a warning.
+ *  Dry Run, Scan and Retry are modes of a Run. `Upload` and `Retry` are
+ *  implemented so far; the others end with [`ExitCode::ConfigError`] and a
+ *  warning.
  */
 export type RunMode = { kind: "upload" } | { kind: "dryRun" } | { kind: "scan" } | 
-/**  Upload only the files that failed in the Run `retry_of`. */
+/**
+ *  Upload only the files that failed in the Run `retry_of`, over its
+ *  Sources (narrowed by [`SourceSelection::Only`]). Needs the Upload
+ *  State; an unknown Run, or one without failed files, ends with
+ *  [`ExitCode::ConfigError`] before anything connects. Files not retried
+ *  keep their place in each Manifest as the Upload State knows them.
+ */
 { kind: "retry"; retryOf: string };
 
 /**  How a Run ended. */

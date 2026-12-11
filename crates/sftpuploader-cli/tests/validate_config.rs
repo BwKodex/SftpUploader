@@ -131,3 +131,36 @@ fn a_headless_run_refuses_an_invalid_config_with_exit_2() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("upload.max_parallel_uploads"), "{stderr}");
 }
+
+#[test]
+fn a_source_naming_a_missing_or_invalid_profile_fails_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), &format!("{VALID}profile = \"slides\"\n"));
+    let output = sftpuploader(dir.path(), &["--validate-config", "--config", &config], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("error: source[alpha].profile"), "{stdout}");
+    assert!(stdout.contains("not found"), "{stdout}");
+
+    // Machine profiles live in `profiles/` beside the Machine Config.
+    std::fs::create_dir(dir.path().join("profiles")).unwrap();
+    let profile = dir.path().join("profiles/slides.toml");
+    std::fs::write(
+        &profile,
+        "name = \"slides\"\nprofile_version = 1\ncompress_patterns = ['(?!x)']\n",
+    )
+    .unwrap();
+    let output = sftpuploader(dir.path(), &["--validate-config", "--config", &config], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("compress_patterns[0]"), "{stdout}");
+
+    std::fs::write(
+        &profile,
+        "name = \"slides\"\nprofile_version = 1\ncompress_patterns = ['\\.txt$']\n",
+    )
+    .unwrap();
+    let output = sftpuploader(dir.path(), &["--validate-config", "--config", &config], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+}

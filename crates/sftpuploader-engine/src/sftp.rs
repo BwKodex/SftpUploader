@@ -1,18 +1,21 @@
 //! The real [`Remote`]: SSH and SFTP over `russh` + `russh-sftp`
 //! (docs/spec/sftp-and-security.md).
 //!
-//! - Host keys are pinned by `sftp.host_key_fingerprint` (`SHA256:<base64>`)
-//!   and checked during key exchange, before any credential is sent. Without
-//!   a pin the connection is refused and the error names the fingerprint the
-//!   server presented.
+//! - Host keys are pinned by `sftp.host_key_fingerprint` (`SHA256:<base64>`
+//!   or the legacy `MD5:aa:bb:...`) and checked during key exchange, before
+//!   any credential is sent. Without a pin the connection is refused and the
+//!   error names the fingerprint the server presented.
 //! - Key exchange follows `sftp.key_exchange`: `prefer` offers the hybrid
 //!   post-quantum exchanges first with classical fallbacks, `require` offers
 //!   only hybrids (and also refuses a classical result in the key-exchange
 //!   hook, at the first exchange and at every rekey), `classical` offers no
 //!   hybrid. The negotiated algorithm is reported through
 //!   [`RemoteSession::key_exchange`].
-//! - Password authentication, the password coming from the
-//!   [`SecretProvider`] under [`names::SFTP_PASSWORD`].
+//! - Password authentication ([`names::SFTP_PASSWORD`]) or a private key
+//!   (`sftp.private_key_path`, passphrase [`names::SFTP_KEY_PASSPHRASE`];
+//!   see [`decode_private_key`] for the formats).
+//! - Without `posix-rename@openssh.com` a replacing rename falls back to
+//!   RENAME, then REMOVE + RENAME (not atomic).
 //! - Uploads pipeline writes through `RawSftpSession::write_nowait` with at
 //!   most [`IN_FLIGHT_WRITES`] unacknowledged requests. Bytes are reported
 //!   to [`AckedBytes`] only once the server acknowledged them, in order, so
@@ -25,21 +28,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use russh::keys::{HashAlg, PublicKeyOrCertificate};
-use russh::{AlgorithmKind, Preferred, client};
+use russh::keys::ssh_key::public::KeyData;
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{AlgorithmKind, ChannelMsg, Preferred, client};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits;
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use sftpuploader_core::config::{KeyExchange, SftpConfig};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use sftpuploader_core::config::{AuthMethod, KeyExchange, SftpConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 use crate::remote::{
-    AckedBytes, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
+    AckedBytes, CommandOutput, Remote, RemoteError, RemoteErrorKind, RemoteFileInfo, RemoteSession,
     is_post_quantum_kex,
 };
-use crate::secrets::{SecretProvider, names};
+use crate::secrets::{Secret, SecretProvider, names};
+pub use crate::sftp_keys::decode_private_key;
 
 /// Bytes per SFTP WRITE request (OpenSSH's own client uses the same 32 KiB);
 /// smaller when the server's `limits@openssh.com` says so.
@@ -87,12 +93,7 @@ impl Remote for SftpRemote {
             .as_deref()
             .map(Pin::parse)
             .transpose()?;
-        let password = secrets.get(names::SFTP_PASSWORD).ok_or_else(|| {
-            RemoteError::failed(format!(
-                "no SFTP password: set {} or store it with --set-secret sftp_password",
-                names::SFTP_PASSWORD
-            ))
-        })?;
+        let credentials = Credentials::load(destination, secrets)?;
 
         // `sftp.connect_timeout_seconds` bounds connecting, key exchange and
         // authentication together; `sftp.keep_alive_seconds` = 0 turns
@@ -105,7 +106,7 @@ impl Remote for SftpRemote {
             destination.port,
             username,
             pin,
-            password.expose(),
+            &credentials,
             keep_alive,
             destination.key_exchange,
         );
@@ -125,7 +126,7 @@ async fn open_session(
     port: u16,
     username: &str,
     pin: Option<Pin>,
-    password: &str,
+    credentials: &Credentials,
     keep_alive: Option<Duration>,
     policy: KeyExchange,
 ) -> Result<SftpSession, RemoteError> {
@@ -157,8 +158,7 @@ async fn open_session(
                      set sftp.host_key_fingerprint to accept it"
                 )),
                 Some(pin) => RemoteError::denied(format!(
-                    "host key mismatch for {host}: expected {}, the server presents {presented}",
-                    pin.0
+                    "host key mismatch for {host}: expected {pin}, the server presents {presented}"
                 )),
             });
         }
@@ -185,10 +185,23 @@ async fn open_session(
     };
     let key_exchange = lock(&negotiated).clone();
 
-    let auth = ssh
-        .authenticate_password(username, password)
-        .await
-        .map_err(|e| RemoteError::failed(format!("authentication failed: {e}")))?;
+    let auth = match credentials {
+        Credentials::Password(password) => {
+            ssh.authenticate_password(username, password.expose()).await
+        }
+        Credentials::Key(key) => {
+            // RSA keys sign with the best hash the server accepts (SHA-512 or
+            // SHA-256): servers refuse SHA-1 `ssh-rsa` nowadays.
+            let hash = ssh
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| RemoteError::failed(format!("authentication failed: {e}")))?
+                .flatten();
+            ssh.authenticate_publickey(username, PrivateKeyWithHashAlg::new(key.clone(), hash))
+                .await
+        }
+    }
+    .map_err(|e| RemoteError::failed(format!("authentication failed: {e}")))?;
     if !auth.success() {
         return Err(RemoteError::denied(format!(
             "authentication failed for user {username}"
@@ -209,21 +222,32 @@ async fn open_session(
     let has = |name: &str, ver: &str| version.extensions.get(name).is_some_and(|v| v == ver);
     let posix_rename = has(extensions::POSIX_RENAME, "1");
     let mut chunk = WRITE_CHUNK;
+    let mut read_chunk = WRITE_CHUNK as u32;
     if has(extensions::LIMITS, "1") {
         let limits = Limits::from(sftp.limits().await.map_err(map_err)?);
         if let Some(write_len) = limits.write_len {
             chunk = chunk.min(usize::try_from(write_len).unwrap_or(usize::MAX));
         }
+        if let Some(read_len) = limits.read_len {
+            read_chunk = read_chunk.min(u32::try_from(read_len).unwrap_or(u32::MAX));
+        }
         sftp.set_limits(limits);
     }
 
     Ok(SftpSession {
-        _ssh: ssh,
+        ssh,
         sftp,
         posix_rename,
         chunk,
+        read_chunk,
         key_exchange,
     })
+}
+
+/// How the session authenticates (`sftp.auth_method`).
+enum Credentials {
+    Password(Secret),
+    Key(Arc<PrivateKey>),
 }
 
 /// The algorithm preferences for a `sftp.key_exchange` policy.
@@ -256,26 +280,118 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A configured host-key pin: the base64 part of a `SHA256:` fingerprint.
-#[derive(Debug, Clone)]
-struct Pin(String);
-
-impl Pin {
-    fn parse(text: &str) -> Result<Self, RemoteError> {
-        let text = text.trim();
-        match text.split_once(':') {
-            Some((alg, b64)) if alg.eq_ignore_ascii_case("SHA256") && !b64.is_empty() => {
-                Ok(Self(format!("SHA256:{}", b64.trim_end_matches('='))))
+impl Credentials {
+    fn load(destination: &SftpConfig, secrets: &dyn SecretProvider) -> Result<Self, RemoteError> {
+        match destination.auth_method {
+            AuthMethod::Password => secrets
+                .get(names::SFTP_PASSWORD)
+                .map(Self::Password)
+                .ok_or_else(|| {
+                    RemoteError::failed(format!(
+                        "no SFTP password: set {} or store it with --set-secret sftp_password",
+                        names::SFTP_PASSWORD
+                    ))
+                }),
+            AuthMethod::PrivateKey => {
+                let path = destination
+                    .private_key_path
+                    .as_deref()
+                    .ok_or_else(|| RemoteError::failed("sftp.private_key_path is not set"))?;
+                let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+                    RemoteError::failed(format!(
+                        "cannot read the private key {}: {e}",
+                        path.display()
+                    ))
+                })?);
+                let passphrase = secrets.get(names::SFTP_KEY_PASSPHRASE);
+                let key = decode_private_key(&text, passphrase.as_ref().map(Secret::expose))
+                    .map_err(|e| {
+                        RemoteError::new(e.kind, format!("{}: {}", path.display(), e.message))
+                    })?;
+                Ok(Self::Key(Arc::new(key)))
             }
-            Some((alg, _)) if alg.eq_ignore_ascii_case("MD5") => Err(RemoteError::new(
-                RemoteErrorKind::Unsupported,
-                "MD5 host-key fingerprints are not supported yet; use the SHA256 form",
-            )),
-            _ => Err(RemoteError::failed(format!(
-                "sftp.host_key_fingerprint '{text}' is not of the form SHA256:<base64>"
-            ))),
         }
     }
+}
+
+/// A configured host-key pin (`sftp.host_key_fingerprint`), normalised to
+/// the form `ssh-keygen -l` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pin {
+    /// `SHA256:<base64 without padding>`.
+    Sha256(String),
+    /// `MD5:<lower-case hex pairs joined by colons>`.
+    Md5(String),
+}
+
+impl Pin {
+    /// Accepts `SHA256:<base64>` (padding optional), `MD5:aa:bb:...` and the
+    /// bare legacy `aa:bb:...` form; prefixes and hex digits in any case.
+    fn parse(text: &str) -> Result<Self, RemoteError> {
+        let text = text.trim();
+        let (alg, rest) = text.split_once(':').unwrap_or(("", text));
+        if alg.eq_ignore_ascii_case("SHA256") && !rest.is_empty() {
+            return Ok(Self::Sha256(format!(
+                "SHA256:{}",
+                rest.trim_end_matches('=')
+            )));
+        }
+        let md5 = if alg.eq_ignore_ascii_case("MD5") {
+            rest
+        } else {
+            text
+        };
+        parse_md5(md5).map(Self::Md5).ok_or_else(|| {
+            RemoteError::failed(format!(
+                "sftp.host_key_fingerprint '{text}' is not of the form SHA256:<base64> \
+                 or MD5:<16 hex pairs>"
+            ))
+        })
+    }
+
+    /// The fingerprint of `key` in this pin's form.
+    fn fingerprint_of(&self, key: &KeyData) -> String {
+        match self {
+            Self::Sha256(_) => key.fingerprint(HashAlg::Sha256).to_string(),
+            Self::Md5(_) => md5_fingerprint(key),
+        }
+    }
+
+    fn matches(&self, fingerprint: &str) -> bool {
+        match self {
+            Self::Sha256(pin) | Self::Md5(pin) => pin == fingerprint,
+        }
+    }
+}
+
+impl std::fmt::Display for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sha256(pin) | Self::Md5(pin) => f.write_str(pin),
+        }
+    }
+}
+
+/// `MD5:` and 16 lower-case hex pairs, from `aa:bb:...` in any case.
+fn parse_md5(text: &str) -> Option<String> {
+    let pairs: Vec<&str> = text.split(':').collect();
+    let valid = pairs.len() == 16
+        && pairs
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()));
+    valid.then(|| format!("MD5:{}", pairs.join(":").to_ascii_lowercase()))
+}
+
+/// The legacy fingerprint, as `ssh-keygen -l -E md5` prints it: MD5 over
+/// the key's SSH wire encoding.
+fn md5_fingerprint(key: &KeyData) -> String {
+    let blob = PublicKey::from(key.clone()).to_bytes().unwrap_or_default();
+    let hex: Vec<String> = md5::compute(blob)
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("MD5:{}", hex.join(":"))
 }
 
 /// Checks the server's host key during key exchange, before authentication,
@@ -300,8 +416,16 @@ impl client::Handler for HostKeyCheck {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.key_data(),
             PublicKeyOrCertificate::Certificate(cert) => cert.public_key(),
         };
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let accepted = self.pin.as_ref().is_some_and(|pin| pin.0 == fingerprint);
+        // Named in the pin's own form; without a pin in the SHA-256 form
+        // current tools print.
+        let fingerprint = match &self.pin {
+            Some(pin) => pin.fingerprint_of(key),
+            None => key.fingerprint(HashAlg::Sha256).to_string(),
+        };
+        let accepted = self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| pin.matches(&fingerprint));
         *self.presented.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         Ok(accepted)
     }
@@ -324,11 +448,15 @@ impl client::Handler for HostKeyCheck {
 }
 
 struct SftpSession {
-    /// Keeps the SSH connection open for as long as the session lives.
-    _ssh: client::Handle<HostKeyCheck>,
+    /// The SSH connection: open for as long as the session lives, and used
+    /// for commands (hash Verification).
+    ssh: client::Handle<HostKeyCheck>,
     sftp: RawSftpSession,
     posix_rename: bool,
+    /// Bytes per WRITE request.
     chunk: usize,
+    /// Bytes per READ request.
+    read_chunk: u32,
     key_exchange: Option<String>,
 }
 
@@ -389,17 +517,15 @@ impl RemoteSession for SftpSession {
                 .map(|_| ())
                 .map_err(map_err);
         }
-        if !self.posix_rename {
-            return Err(RemoteError::new(
-                RemoteErrorKind::Unsupported,
-                "the server does not support posix-rename@openssh.com",
-            ));
+        if self.posix_rename {
+            match self.sftp.posix_rename(from, to).await {
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => {
+                    self.posix_rename = false;
+                }
+                other => return other.map(|_| ()).map_err(map_err),
+            }
         }
-        self.sftp
-            .posix_rename(from, to)
-            .await
-            .map(|_| ())
-            .map_err(map_err)
+        self.replace_without_posix_rename(from, to).await
     }
 
     fn key_exchange(&self) -> Option<String> {
@@ -419,9 +545,118 @@ impl RemoteSession for SftpSession {
             Err(e) => Err(map_err(e)),
         }
     }
+
+    async fn read(
+        &mut self,
+        path: &str,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError> {
+        let handle = self
+            .sftp
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(map_err)?
+            .handle;
+        let read = self.read_all(&handle, sink).await;
+        let closed = self.sftp.close(handle).await.map_err(map_err);
+        read?;
+        closed.map(|_| ())
+    }
+
+    async fn run_command(&mut self, command: &str) -> Result<CommandOutput, RemoteError> {
+        let mut channel = self
+            .ssh
+            .channel_open_session()
+            .await
+            .map_err(|e| RemoteError::failed(format!("cannot open an SSH channel: {e}")))?;
+        channel.exec(true, command).await.map_err(|e| {
+            RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                format!("the server runs no commands: {e}"),
+            )
+        })?;
+        // No input: a server that forces an SFTP-only shell then ends the
+        // command instead of waiting for SFTP packets.
+        let _ = channel.eof().await;
+        let mut output = CommandOutput::default();
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => output.stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } => output.stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => output.exit_status = Some(exit_status),
+                ChannelMsg::Failure => {
+                    return Err(RemoteError::new(
+                        RemoteErrorKind::Unsupported,
+                        "the server refuses to run commands",
+                    ));
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(output)
+    }
 }
 
 impl SftpSession {
+    /// Reads the open handle to its end into `sink`, one request at a time.
+    async fn read_all(
+        &self,
+        handle: &russh_sftp::protocol::SftpHandle,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<(), RemoteError> {
+        let mut offset = 0u64;
+        loop {
+            let data = match self.sftp.read(handle, offset, self.read_chunk).await {
+                Ok(data) => data.data,
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
+                Err(e) => return Err(map_err(e)),
+            };
+            if data.is_empty() {
+                break;
+            }
+            sink.write_all(&data)
+                .await
+                .map_err(|e| RemoteError::failed(format!("cannot take the content read: {e}")))?;
+            offset += data.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// The fallback when the server has no `posix-rename@openssh.com`: a
+    /// plain SFTP RENAME, which fails if `to` exists; then REMOVE `to` and
+    /// RENAME again. Not atomic: between the two steps `to` is briefly
+    /// missing (never partial).
+    async fn replace_without_posix_rename(
+        &mut self,
+        from: &str,
+        to: &str,
+    ) -> Result<(), RemoteError> {
+        let Err(first) = self.sftp.rename(from, to).await else {
+            return Ok(());
+        };
+        match self.sftp.remove(to).await {
+            Ok(_) => self
+                .sftp
+                .rename(from, to)
+                .await
+                .map(|_| ())
+                .map_err(map_err),
+            // Nothing to replace: the first refusal had another reason.
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                Err(map_err(first))
+            }
+            Err(remove) => {
+                let mut error = map_err(remove);
+                error.message = format!(
+                    "the server has no posix-rename and {to} cannot be removed to replace it: {}",
+                    error.message
+                );
+                Err(error)
+            }
+        }
+    }
+
     /// Streams `content` to the open handle with a bounded window of
     /// unacknowledged writes, reporting acknowledged bytes in order.
     async fn write_all(

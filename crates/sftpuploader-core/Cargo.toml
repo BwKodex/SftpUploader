@@ -26,12 +26,15 @@ time.workspace = true
 uuid.workspace = true
 crc32fast.workspace = true
 regex.workspace = true
+miniz_oxide.workspace = true
+zip.workspace = true
+# Only to give zip's deflate reader its pure-Rust backend.
+flate2.workspace = true
 specta = { workspace = true, optional = true }
 
 [dev-dependencies]
 jsonschema.workspace = true
 tempfile.workspace = true
-zip.workspace = true
 
 [lints]
 workspace = true

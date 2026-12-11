@@ -43,10 +43,21 @@ zeroize = "1"
 gethostname = "1"
 crc32fast = "1.5"
 regex = "1"
+# The pinned deflate encoder for opt-in compression (docs/spec/packaging.md):
+# an upgrade changes compressed Archive bytes, so it is exact and deliberate
+# (core/tests/deflate.rs pins the bytes and the version).
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 # SFTP stack, pinned exactly (docs/spec/sftp-and-security.md): russh-sftp 4.0
 # is new, so upgrades are deliberate and re-run the container tier.
 russh = "=0.66.1"
 russh-sftp = "=4.0.0"
+# Legacy PEM key decryption and MD5 host-key fingerprints (the versions russh
+# already pulls in).
+aes = "0.9"
+cbc = { version = "0.2", features = ["block-padding"] }
+des = "0.9"
+md5 = "0.8"
+data-encoding = "2"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 # Secret Store (docs/spec/state-secrets-config.md). aes-gcm 0.10 / hkdf 0.12
 # stay on the sha2 0.10 line used for hashing.
@@ -67,10 +78,18 @@ futures-util = { version = "0.3", default-features = false }
 # derive `specta::Type` only behind their `specta` feature, which only the
 # Tauri app enables.
 specta = { version = "=2.0.0-rc.29", features = ["derive"] }
+# Zip reader for restore (core); also the standard reader in the zip tests.
+# deflate-flate2 on flate2's pure-Rust backend reads compressed members.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# Terminal UI (docs/spec/ui.md): ratatui on crossterm 0.29 (re-exported as
+# `ratatui::crossterm`, so the two never disagree on versions).
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
 # Test-only
+insta = "1"
+portable-pty = "0.9"
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
-zip = { version = "9", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

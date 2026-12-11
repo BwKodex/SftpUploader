@@ -1,8 +1,10 @@
 //! The Manifest writer, seen from outside: the JSON it produces.
 
 use serde_json::{Value, json};
+use sftpuploader_core::config::PackagingPolicy;
 use sftpuploader_core::manifest::{
-    ArchiveMember, ManifestHeader, ManifestNode, Problem, RunKind, write_manifest,
+    ArchiveMember, EncoderInfo, ManifestHeader, ManifestNode, Packaging, Problem, ProfileInfo,
+    RunKind, write_manifest,
 };
 use time::macros::datetime;
 
@@ -36,6 +38,7 @@ fn header(complete: bool) -> ManifestHeader {
         tool_version: "2026.12.0".into(),
         machine_name: "host-1".into(),
         supersedes: vec![],
+        packaging: None,
     }
 }
 
@@ -58,6 +61,7 @@ fn a_manifest_of_nested_files_and_an_archive_is_valid_and_lists_everything() {
                 size: 11,
                 sha256: HASH_A.into(),
                 modified: Some(datetime!(2026-01-02 03:04:05 UTC)),
+                deflated: false,
             }],
         ),
         ManifestNode::file("data/x/two.bin", 0, HASH_B),
@@ -171,6 +175,7 @@ fn a_legacy_archive_carries_its_rule_and_entry_base_in_tree_and_members() {
             size: 11,
             sha256: HASH_A.into(),
             modified: None,
+            deflated: false,
         }],
     )
     .with_rule("tiles")
@@ -186,4 +191,98 @@ fn a_legacy_archive_carries_its_rule_and_entry_base_in_tree_and_members() {
     assert_eq!(archive["rule"], "tiles");
     assert_eq!(archive["entryBase"], "slide");
     assert_eq!(archive["members"][0]["path"], "slide/a.jpg");
+}
+
+#[test]
+fn a_grouped_archive_carries_its_run_unit_and_group_and_a_run_level_one_no_group() {
+    let member = |path: &str| ArchiveMember {
+        path: path.into(),
+        size: 11,
+        sha256: HASH_A.into(),
+        modified: None,
+        deflated: false,
+    };
+    let nodes = vec![
+        ManifestNode::archive("run_1/S1.zip", 22, HASH_B, vec![member("run_1/S1.tif")])
+            .with_rule("images")
+            .with_run_unit("run_1")
+            .with_group("S1"),
+        ManifestNode::archive("run_1/_run.zip", 22, HASH_B, vec![member("run_1/log.txt")])
+            .with_run_unit("run_1"),
+    ];
+    let manifest = write(&header(true), &[], &nodes);
+    validate(&manifest);
+    assert_eq!(
+        manifest["members"],
+        json!([
+            { "path": "run_1/S1.zip", "type": "archive", "size": 22, "sha256": HASH_B,
+              "rule": "images", "runUnit": "run_1", "group": "S1" },
+            { "path": "run_1/_run.zip", "type": "archive", "size": 22, "sha256": HASH_B,
+              "runUnit": "run_1" }
+        ])
+    );
+    let run = &manifest["root"]["children"][0]["children"];
+    assert_eq!(run[0]["runUnit"], "run_1");
+    assert_eq!(run[0]["group"], "S1");
+    assert!(run[1].get("group").is_none());
+}
+
+#[test]
+fn the_packaging_object_records_the_policy_and_is_omitted_when_unknown() {
+    let mut h = header(true);
+    assert!(write(&h, &[], &[]).get("packaging").is_none());
+
+    h.packaging = Some(Packaging {
+        policy: PackagingPolicy::Archive,
+        profile: Some(ProfileInfo {
+            name: "slides".into(),
+            version: 3,
+            sha256: HASH_A.into(),
+        }),
+        encoder: None,
+    });
+    let manifest = write(&h, &[], &[]);
+    validate(&manifest);
+    assert_eq!(
+        manifest["packaging"],
+        json!({ "policy": "Archive", "profile": { "name": "slides", "version": 3, "sha256": HASH_A } })
+    );
+
+    h.packaging = Some(Packaging {
+        policy: PackagingPolicy::Upload,
+        profile: None,
+        encoder: Some(EncoderInfo {
+            name: "deflate-crate".into(),
+            version: "1.0.0".into(),
+            level: 6,
+        }),
+    });
+    let manifest = write(&h, &[], &[]);
+    validate(&manifest);
+    assert_eq!(
+        manifest["packaging"],
+        json!({ "policy": "Upload", "encoder": { "name": "deflate-crate", "version": "1.0.0", "level": 6 } })
+    );
+}
+
+#[test]
+fn a_compressed_member_is_marked_deflate_and_a_stored_one_is_not() {
+    let member = |path: &str, deflated| ArchiveMember {
+        path: path.into(),
+        size: 11,
+        sha256: HASH_A.into(),
+        modified: None,
+        deflated,
+    };
+    let node = ManifestNode::archive(
+        "_run.zip",
+        22,
+        HASH_B,
+        vec![member("a.txt", true), member("b.jpg", false)],
+    );
+    let manifest = write(&header(true), &[], &[node]);
+    validate(&manifest);
+    let members = &manifest["root"]["children"][0]["members"];
+    assert_eq!(members[0]["compression"], "deflate");
+    assert!(members[1].get("compression").is_none());
 }

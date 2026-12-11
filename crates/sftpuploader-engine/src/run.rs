@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sftpuploader_core::config::Config;
+use sftpuploader_core::profile::ProfileStore;
 use sftpuploader_core::run::{ExitCode, FileOutcome};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
@@ -20,7 +21,7 @@ use crate::orchestrator;
 use crate::remote::Remote;
 use crate::secrets::SecretProvider;
 use crate::source::SourceFactory;
-use crate::state::StateStore;
+use crate::state::{RunFileRecord, RunRecord, StateError, StateStore};
 
 pub type RunId = Uuid;
 
@@ -38,13 +39,25 @@ pub struct EngineDeps {
 pub struct Engine {
     deps: EngineDeps,
     state: Option<StateStore>,
+    profiles: Option<ProfileStore>,
 }
 
 impl Engine {
     /// An engine without Upload State: every Run uploads every file and
     /// nothing is recorded.
     pub fn new(deps: EngineDeps) -> Self {
-        Self { deps, state: None }
+        Self {
+            deps,
+            state: None,
+            profiles: None,
+        }
+    }
+
+    /// Finds the Packaging Profiles Sources name in `profiles`. Without
+    /// one, a Source that names a profile is a configuration error.
+    pub fn with_profiles(mut self, profiles: ProfileStore) -> Self {
+        self.profiles = Some(profiles);
+        self
     }
 
     /// Keeps the Upload State and Run History in `state`: unchanged files
@@ -74,6 +87,7 @@ impl Engine {
                 progress: progress_tx,
                 cancel: cancel.clone(),
                 state: self.state.clone(),
+                profiles: self.profiles.clone(),
             },
         ));
         RunHandle {
@@ -86,6 +100,79 @@ impl Engine {
             task,
         }
     }
+}
+
+impl Engine {
+    /// The files that failed in the past Run `run_id`: what a Retry of it
+    /// uploads ("Retry N failed"). Reads committed data; call it outside
+    /// async code or through `spawn_blocking`.
+    pub fn failed_files(&self, run_id: RunId) -> Result<Vec<RunFileRecord>, HistoryError> {
+        let state = self.state.as_ref().ok_or(HistoryError::NoState)?;
+        failed_files_of(state, run_id).map(|(_, files)| files)
+    }
+
+    /// Asks the Running Run `run_id` to cancel, wherever it runs: this
+    /// process or another one sharing the Data Directory. It stops with exit
+    /// 130 within `state.cancel_poll_seconds`. Returns false when no such Run
+    /// is running.
+    pub async fn request_cancel(&self, run_id: RunId) -> Result<bool, HistoryError> {
+        let state = self.state.as_ref().ok_or(HistoryError::NoState)?;
+        Ok(state.request_cancel(run_id, self.deps.clock.now()).await?)
+    }
+}
+
+/// Why the Run History cannot answer (retry, cancel request).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HistoryError {
+    /// The engine has no Upload State.
+    NoState,
+    /// No Run with this id in the Run History.
+    UnknownRun(RunId),
+    /// The Run has no failed files to retry.
+    NoFailedFiles(RunId),
+    State(StateError),
+}
+
+impl std::fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HistoryError::NoState => f.write_str(
+                "retrying or cancelling a Run needs the Upload State (a Data Directory)",
+            ),
+            HistoryError::UnknownRun(id) => write!(
+                f,
+                "no Run {id} in the Run History (see `sftpuploader --list-runs`)"
+            ),
+            HistoryError::NoFailedFiles(id) => write!(f, "Run {id} has no failed files to retry"),
+            HistoryError::State(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for HistoryError {}
+
+impl From<StateError> for HistoryError {
+    fn from(e: StateError) -> Self {
+        HistoryError::State(e)
+    }
+}
+
+/// The past Run `run_id` and its failed files (at least one).
+pub(crate) fn failed_files_of(
+    state: &StateStore,
+    run_id: RunId,
+) -> Result<(RunRecord, Vec<RunFileRecord>), HistoryError> {
+    let run = state.run(run_id)?.ok_or(HistoryError::UnknownRun(run_id))?;
+    let failed: Vec<RunFileRecord> = state
+        .run_files(run_id)?
+        .into_iter()
+        .filter(|f| f.outcome == FileOutcome::Failed)
+        .collect();
+    if failed.is_empty() {
+        return Err(HistoryError::NoFailedFiles(run_id));
+    }
+    Ok((run, failed))
 }
 
 /// What to run.
@@ -108,8 +195,9 @@ impl RunRequest {
     }
 }
 
-/// Dry Run, Scan and Retry are modes of a Run. Only `Upload` is implemented
-/// so far; the others end with [`ExitCode::ConfigError`] and a warning.
+/// Dry Run, Scan and Retry are modes of a Run. `Upload` and `Retry` are
+/// implemented so far; the others end with [`ExitCode::ConfigError`] and a
+/// warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -117,7 +205,11 @@ pub enum RunMode {
     Upload,
     DryRun,
     Scan,
-    /// Upload only the files that failed in the Run `retry_of`.
+    /// Upload only the files that failed in the Run `retry_of`, over its
+    /// Sources (narrowed by [`SourceSelection::Only`]). Needs the Upload
+    /// State; an unknown Run, or one without failed files, ends with
+    /// [`ExitCode::ConfigError`] before anything connects. Files not retried
+    /// keep their place in each Manifest as the Upload State knows them.
     #[serde(rename_all = "camelCase")]
     Retry {
         retry_of: RunId,
@@ -342,6 +434,12 @@ impl RunHandle {
     /// A token that cancels this Run, for handing to another task.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
+    }
+
+    /// True once the Run's task has ended (also after a panic, when no
+    /// `Finished` event comes); [`RunHandle::join`] then returns at once.
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
     }
 
     /// Waits for the Run to end. A panic inside the Run becomes exit code 70.

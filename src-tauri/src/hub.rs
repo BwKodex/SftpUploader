@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use sftpuploader_core::config::{ConfigInputs, Severity, load};
+use sftpuploader_core::profile::ProfileStore;
 use sftpuploader_engine::data_dir::{LockError, RunLock};
 use sftpuploader_engine::state::StateStore;
 use sftpuploader_engine::{
@@ -177,7 +178,9 @@ impl RunHub {
             None => SourceSelection::All,
             Some(names) => SourceSelection::Only(names),
         };
-        let engine = Engine::new(self.deps.clone()).with_state(state);
+        let engine = Engine::new(self.deps.clone())
+            .with_state(state)
+            .with_profiles(ProfileStore::for_inputs(&self.inputs));
         let mut handle = engine.start(RunRequest {
             config,
             mode,

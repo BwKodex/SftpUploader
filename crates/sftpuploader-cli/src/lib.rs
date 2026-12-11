@@ -1,16 +1,22 @@
 //! The headless surface of the `sftpuploader` binary, as a library so tests
 //! can drive it with fakes behind the engine seams.
 
+pub mod restore;
+pub mod scheduler_samples;
 pub mod secrets;
+pub mod tui;
 
 use std::io::Write;
 use std::path::Path;
 
-use sftpuploader_core::config::{ConfigInputs, LoadedConfig, Severity, load};
+use sftpuploader_core::config::{ConfigInputs, LoadedConfig, Problem, Severity, load};
+use sftpuploader_core::profile::{self, ProfileStore};
 use sftpuploader_core::run::ExitCode;
 use sftpuploader_engine::data_dir::{self, LockError, RunLock};
 use sftpuploader_engine::state::StateStore;
-use sftpuploader_engine::{Engine, EngineDeps, FileOutcome, RunEvent, RunRequest, RunResult};
+use sftpuploader_engine::{
+    Engine, EngineDeps, FileOutcome, RunEvent, RunId, RunMode, RunRequest, RunResult,
+};
 use time::format_description::well_known::Rfc3339;
 
 /// The one line a Headless Run prints to stdout, without the newline.
@@ -68,7 +74,7 @@ pub fn run_headless_with(
         Some(dir) => DataDir::Given(dir),
         None => DataDir::None,
     };
-    headless(inputs, deps, target, stdout, stderr)
+    headless(inputs, RunMode::Upload, deps, target, stdout, stderr)
 }
 
 /// The binary's Headless Run: the Data Directory comes from the
@@ -80,7 +86,59 @@ pub fn run_headless_shared(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    headless(inputs, deps, DataDir::FromConfig, stdout, stderr)
+    headless(
+        inputs,
+        RunMode::Upload,
+        deps,
+        DataDir::FromConfig,
+        stdout,
+        stderr,
+    )
+}
+
+/// `--retry-failed <run-id>` with the Upload State in `data_dir`: a Headless
+/// Run limited to the files that failed in `retry_of`, over its Sources. An
+/// unknown Run, one without failed files, or no Upload State (`None`) exits
+/// 2 before anything connects.
+pub fn retry_failed_with(
+    inputs: &ConfigInputs,
+    retry_of: RunId,
+    deps: EngineDeps,
+    data_dir: Option<&Path>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let target = match data_dir {
+        Some(dir) => DataDir::Given(dir),
+        None => DataDir::None,
+    };
+    headless(
+        inputs,
+        RunMode::Retry { retry_of },
+        deps,
+        target,
+        stdout,
+        stderr,
+    )
+}
+
+/// The binary's `--retry-failed <run-id>`: [`retry_failed_with`] on the
+/// Data Directory of [`run_headless_shared`], holding the run lock.
+pub fn retry_failed_shared(
+    inputs: &ConfigInputs,
+    retry_of: RunId,
+    deps: EngineDeps,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    headless(
+        inputs,
+        RunMode::Retry { retry_of },
+        deps,
+        DataDir::FromConfig,
+        stdout,
+        stderr,
+    )
 }
 
 /// Where a Headless Run keeps its Upload State and run lock.
@@ -93,6 +151,7 @@ enum DataDir<'a> {
 
 fn headless(
     inputs: &ConfigInputs,
+    mode: RunMode,
     deps: EngineDeps,
     data_dir: DataDir<'_>,
     stdout: &mut dyn Write,
@@ -131,11 +190,14 @@ fn headless(
         }
     };
     let result = runtime.block_on(async {
-        let mut engine = Engine::new(deps);
+        let mut engine = Engine::new(deps).with_profiles(ProfileStore::for_inputs(inputs));
         if let Some(state) = state {
             engine = engine.with_state(state);
         }
-        let mut handle = engine.start(RunRequest::upload(config));
+        let mut handle = engine.start(RunRequest {
+            mode,
+            ..RunRequest::upload(config)
+        });
         let cancel = handle.cancel_token();
         let signals = tokio::spawn(async move {
             if interrupted().await {
@@ -158,7 +220,7 @@ fn headless(
 
 /// Takes the run lock of an existing Data Directory and opens its Upload
 /// State.
-fn open_data_dir(dir: &Path) -> Result<(RunLock, StateStore), (ExitCode, String)> {
+pub(crate) fn open_data_dir(dir: &Path) -> Result<(RunLock, StateStore), (ExitCode, String)> {
     if !dir.is_dir() {
         return Err((ExitCode::ConfigError, missing_data_dir(dir)));
     }
@@ -333,26 +395,32 @@ fn log_event(stderr: &mut dyn Write, event: &RunEvent) {
 /// warnings) and a count line. Returns 2 when there are errors, else 0.
 pub fn validate_config(inputs: &ConfigInputs, stdout: &mut dyn Write) -> u8 {
     let loaded = load(inputs);
-    let _ = write_validation(&loaded, stdout);
+    // The profiles the Sources name, once the configuration itself parses.
+    let profile_problems = loaded
+        .config()
+        .map(|config| profile::check_sources(config, &ProfileStore::for_inputs(inputs)))
+        .unwrap_or_default();
+    let _ = write_validation(&loaded, &profile_problems, stdout);
     let _ = stdout.flush();
-    if loaded.has_errors() {
+    if loaded.has_errors() || !profile_problems.is_empty() {
         ExitCode::ConfigError.code()
     } else {
         ExitCode::Ok.code()
     }
 }
 
-fn write_validation(loaded: &LoadedConfig, out: &mut dyn Write) -> std::io::Result<()> {
-    for problem in loaded.problems() {
+fn write_validation(
+    loaded: &LoadedConfig,
+    extra: &[Problem],
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    // Errors first, then warnings.
+    let mut problems: Vec<&Problem> = loaded.problems().iter().chain(extra).collect();
+    problems.sort_by_key(|p| p.severity != Severity::Error);
+    for problem in &problems {
         writeln!(out, "{problem}")?;
     }
-    let count = |severity| {
-        loaded
-            .problems()
-            .iter()
-            .filter(|p| p.severity == severity)
-            .count()
-    };
+    let count = |severity| problems.iter().filter(|p| p.severity == severity).count();
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let source = loaded
         .machine_config_path()
