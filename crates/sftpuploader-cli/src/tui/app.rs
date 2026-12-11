@@ -132,6 +132,23 @@ impl Tui {
         if self.too_small() {
             return;
         }
+        if self.ctx.runner.host_key_question().is_some() {
+            match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.ctx.runner.answer_host_key(true, &mut self.ctx.log)
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.ctx.runner.answer_host_key(false, &mut self.ctx.log);
+                }
+                _ if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('q' | 'Q')) =>
+                {
+                    self.request_quit();
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Quit::Asking(_) = self.quit {
             match key.code {
                 KeyCode::Char('y' | 'Y') => self.confirm_quit(),
@@ -239,9 +256,46 @@ impl Tui {
         if let Some(tip) = &self.tip {
             self.render_tip(frame, body, tip);
         }
+        if let Some(question) = self.ctx.runner.host_key_question() {
+            self.render_host_key(frame, area, &question);
+        }
         if let Quit::Asking(reason) = self.quit {
             self.render_question(frame, area, reason);
         }
+    }
+
+    /// The first-connection host-key prompt (any page; a Run waits on it).
+    fn render_host_key(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        question: &sftpuploader_engine::host_key::HostKeyQuestion,
+    ) {
+        let theme = &self.ctx.theme;
+        let text = vec![
+            Line::raw(format!(
+                "{}:{} presents a host key no pin covers.",
+                question.host, question.port
+            )),
+            Line::raw(""),
+            Line::raw(question.sha256.clone()),
+            Line::styled(question.md5.clone(), theme.dim()),
+            Line::raw(""),
+            Line::raw("Compare it with the server's fingerprint. Trust it and"),
+            Line::raw("save it for your account? (y trust / n reject)"),
+        ];
+        let height = u16::try_from(text.len() + 2).unwrap_or(u16::MAX);
+        let box_area = centered(area, area.width.saturating_sub(4).min(72), height);
+        let block = theme
+            .block()
+            .title(" Unknown host key ")
+            .title_style(theme.warning())
+            .border_style(theme.warning());
+        frame.render_widget(Clear, box_area);
+        frame.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+            box_area,
+        );
     }
 
     fn render_tip(&self, frame: &mut Frame, area: Rect, tip: &Tip) {

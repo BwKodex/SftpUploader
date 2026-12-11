@@ -21,6 +21,10 @@ use sftpuploader_engine::source::DefaultSourceFactory;
 pub struct Fixture {
     pub dir: tempfile::TempDir,
     pub state: PathBuf,
+    /// The Machine Config file.
+    pub config: PathBuf,
+    /// The User Overrides file (missing at start).
+    pub user: PathBuf,
     pub remote: FakeRemote,
     _runtime: tokio::runtime::Runtime,
     pub tui: Tui,
@@ -53,10 +57,11 @@ pub fn fixture(theme: Theme, size: (u16, u16)) -> Fixture {
         ),
     )
     .unwrap();
+    let user = dir.path().join("account").join("overrides.toml");
     let inputs = ConfigInputs {
-        machine_config: Some(config),
+        machine_config: Some(config.clone()),
         machine_config_required: true,
-        user_overrides: None,
+        user_overrides: Some(user.clone()),
         env: Vec::new(),
         flags: vec![FlagSetting {
             flag: "--data-dir".into(),
@@ -86,6 +91,8 @@ pub fn fixture(theme: Theme, size: (u16, u16)) -> Fixture {
     Fixture {
         dir,
         state,
+        config,
+        user,
         remote,
         _runtime: runtime,
         tui,
