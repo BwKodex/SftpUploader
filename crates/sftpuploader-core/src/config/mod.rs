@@ -12,7 +12,6 @@
 //!
 //! Keys are `snake_case`, enums lowercase `snake_case`, unknown keys are errors.
 
-pub mod edit;
 mod layers;
 pub mod paths;
 pub mod settings;

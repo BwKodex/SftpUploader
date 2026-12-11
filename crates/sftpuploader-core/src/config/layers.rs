@@ -217,31 +217,18 @@ impl LoadedConfig {
 /// Reads, merges and validates every layer. Never fails: problems are in the
 /// result.
 pub fn load(inputs: &ConfigInputs) -> LoadedConfig {
-    load_with(inputs, &Texts::default())
-}
-
-/// Document texts that replace the files of [`ConfigInputs`] (an edit not
-/// yet saved). None reads the file.
-#[derive(Debug, Default)]
-pub(crate) struct Texts {
-    pub machine: Option<String>,
-    pub user: Option<String>,
-}
-
-/// [`load`] with some documents given as text instead of read from disk.
-pub(crate) fn load_with(inputs: &ConfigInputs, texts: &Texts) -> LoadedConfig {
     let mut merged = Merged::default();
     let mut problems = Vec::new();
 
     let mut machine_config_writable = false;
     if let Some(path) = &inputs.machine_config {
-        match read_document(path, texts.machine.as_deref(), &mut problems) {
+        match read_document(path, &mut problems) {
             Some(doc) => {
                 machine_config_writable =
                     std::fs::OpenOptions::new().append(true).open(path).is_ok();
                 merged.apply(&doc, &origin(Layer::Machine, path));
             }
-            None if !path.exists() && texts.machine.is_none() => {
+            None if !path.exists() => {
                 let problem = Problem::error("", "configuration file not found")
                     .at(Some(&path.display().to_string()));
                 problems.push(if inputs.machine_config_required {
@@ -259,8 +246,8 @@ pub(crate) fn load_with(inputs: &ConfigInputs, texts: &Texts) -> LoadedConfig {
         }
     }
     if let Some(path) = &inputs.user_overrides
-        && (texts.user.is_some() || path.exists())
-        && let Some(doc) = read_document(path, texts.user.as_deref(), &mut problems)
+        && path.exists()
+        && let Some(doc) = read_document(path, &mut problems)
     {
         merged.apply(&doc, &origin(Layer::User, path));
     }
@@ -317,13 +304,9 @@ fn origin(layer: Layer, path: &Path) -> Origin {
 }
 
 /// Reads and walks one TOML file; None if it cannot be read or parsed.
-fn read_document(path: &Path, given: Option<&str>, problems: &mut Vec<Problem>) -> Option<Table> {
+fn read_document(path: &Path, problems: &mut Vec<Problem>) -> Option<Table> {
     let location = path.display().to_string();
-    let read = match given {
-        Some(text) => Ok(text.to_owned()),
-        None => std::fs::read_to_string(path),
-    };
-    let text = match read {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
