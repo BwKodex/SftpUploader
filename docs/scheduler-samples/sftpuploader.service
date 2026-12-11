@@ -1,0 +1,25 @@
+# SftpUploader: systemd service sample (Linux). See docs/scheduling.md.
+# Save as /etc/systemd/system/sftpuploader.service, next to sftpuploader.timer.
+# Check with: systemd-analyze verify /etc/systemd/system/sftpuploader.service
+# Started by sftpuploader.timer; run once by hand with:
+#   sudo systemctl start sftpuploader.service
+[Unit]
+Description=SftpUploader headless upload Run
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The account that runs uploads. It must be in the Data Directory's group
+# (see sftpuploader --init-data-dir) and own the secrets it uses.
+User=sftpuploader
+# Uses the default Data Directory (/var/lib/sftpuploader); add
+# --data-dir <path> to use another one.
+ExecStart=/usr/local/bin/sftpuploader --headless
+# Secrets for a scheduled Run: the environment wins over the Secret Store.
+# A _FILE variable names a file that holds the value.
+#Environment=SFTPUPLOADER_SFTP_PASSWORD_FILE=/etc/sftpuploader/sftp-password
+# Exit 4 means another Run held the run lock; this slot is skipped.
+SuccessExitStatus=4
+Nice=10
+IOSchedulingClass=idle
